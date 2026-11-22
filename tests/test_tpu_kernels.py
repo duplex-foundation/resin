@@ -1097,6 +1097,65 @@ class TestRpaDecodeBlockSizes:
                 atol=3e-2,
             )
 
+    def test_rpa_v3_case_vmem_limit_capped(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import importlib
+
+        from jax._src import tpu_info
+        from jax.experimental import pallas as pl
+
+        rpa_mod = importlib.import_module(
+            "resin.backend.tpu.kernels.ragged_paged_attention"
+        )
+        v7x_info = tpu_info.get_tpu_info_for_chip(tpu_info.ChipVersion("7x"), 1)
+        assert v7x_info.vmem_capacity_bytes == 64 * 1024 * 1024
+
+        captured_calls: list[tuple[str, int | None]] = []
+        orig_pallas_call = pl.pallas_call
+
+        def _spy_pallas_call(*args: Any, **kwargs: Any) -> Any:
+            cp = kwargs.get("compiler_params")
+            captured_calls.append(
+                (kwargs.get("name", ""), getattr(cp, "vmem_limit_bytes", None))
+            )
+            return orig_pallas_call(*args, **kwargs)
+
+        monkeypatch.setattr(rpa_mod, "get_tpu_version", lambda: 7)
+        monkeypatch.setattr(rpa_mod.pltpu, "get_tpu_info", lambda: v7x_info)
+        monkeypatch.setattr(pl, "pallas_call", _spy_pallas_call)
+
+        cache = jax.ShapeDtypeStruct(
+            get_kv_cache_shape(64, 256, 2, 128, jnp.float8_e4m3fn), jnp.float8_e4m3fn
+        )
+        q = jax.ShapeDtypeStruct((8, 16, 128), jnp.bfloat16)
+        k = jax.ShapeDtypeStruct((8, 2, 128), jnp.float8_e4m3fn)
+        v = jax.ShapeDtypeStruct((8, 2, 128), jnp.float8_e4m3fn)
+        kv_lens = jax.ShapeDtypeStruct((8,), jnp.int32)
+        page_indices = jax.ShapeDtypeStruct((8 * 36,), jnp.int32)
+        cu_q_lens = jax.ShapeDtypeStruct((9,), jnp.int32)
+        dist = jax.ShapeDtypeStruct((3,), jnp.int32)
+
+        _ = jax.make_jaxpr(
+            lambda q_i, k_i, v_i, c_i, kl_i, pi_i, cq_i, d_i: (
+                rpa_mod.ragged_paged_attention(
+                    q_i, k_i, v_i, c_i, kl_i, pi_i, cq_i, d_i, sm_scale=128**-0.5
+                )
+            )
+        )(q, k, v, cache, kv_lens, page_indices, cu_q_lens, dist)
+
+        rpad_calls = [
+            (name, vmem) for name, vmem in captured_calls if name.startswith("RPAd-")
+        ]
+        rpam_calls = [
+            (name, vmem) for name, vmem in captured_calls if name.startswith("RPAm-")
+        ]
+        assert rpad_calls and rpam_calls
+        assert rpad_calls[0][0] == "RPAd-p_256-bq_1_1-bkv_4096_4096"
+        for _name, vmem in rpad_calls + rpam_calls:
+            assert vmem is not None
+            assert 16 * 1024 * 1024 <= vmem <= 24 * 1024 * 1024
+
 
 def _qwix_reference_fp8_w8a8(x: np.ndarray, w: np.ndarray) -> np.ndarray:
     """Independent Qwix symmetric absmax FP8 W8A8 reference (x: [T, K], w: [N, K])."""
@@ -1354,13 +1413,18 @@ class TestFp8Matmul:
             for n_out, n_in in tp2_shapes:
                 assert (batch, n_out, n_in) in _TPU7X_FP8_TUNED_BLOCKS
 
+        for bs in (8, 16, 32, 64, 96, 128, 160, 192):
+            assert get_tuned_block_sizes(
+                bs, 5120, 4096, tpu_version=7, quantize_activation=False
+            ) == Fp8MatmulTileSizes(bs, 640, 4096, 3)
+        for bs in (224, 256, 288, 320):
+            assert get_tuned_block_sizes(
+                bs, 5120, 4096, tpu_version=7, quantize_activation=False
+            ) == Fp8MatmulTileSizes(bs, 1280, 4096, 3)
         for bs in (288, 320):
             assert get_tuned_block_sizes(
                 bs, 5120, 5120, tpu_version=7, quantize_activation=False
             ) == Fp8MatmulTileSizes(bs, 1280, 5120)
-            assert get_tuned_block_sizes(
-                bs, 5120, 4096, tpu_version=7, quantize_activation=False
-            ) == Fp8MatmulTileSizes(bs, 1280, 4096)
             assert get_tuned_block_sizes(
                 bs, 5120, 12800, tpu_version=7, quantize_activation=False
             ) == Fp8MatmulTileSizes(bs, 512, 12800, 3)
@@ -1770,6 +1834,86 @@ class TestNormAndRope:
             )
         finally:
             counter.close()
+
+    @pytest.mark.parametrize("batch", [1, 7, 8, 33, 320])
+    @pytest.mark.parametrize("k_dim", [256, 5120])
+    def test_pallas_rms_norm_fp8_quant_1d_weight(self, batch: int, k_dim: int) -> None:
+        from resin.backend.tpu.kernels.norm_rope import (
+            pallas_qkv_norm_rope_pack,
+            pallas_rms_norm_fp8_quant,
+        )
+
+        rng = np.random.default_rng(1100 + batch * 17 + k_dim)
+        x = jnp.asarray(rng.standard_normal((batch, k_dim)) * 0.4, jnp.bfloat16)
+        res = jnp.asarray(rng.standard_normal((batch, k_dim)) * 0.4, jnp.bfloat16)
+        w_1d = jnp.asarray(rng.uniform(0.5, 1.5, size=(k_dim,)), jnp.bfloat16)
+
+        jaxpr_plain = jax.make_jaxpr(
+            lambda xi, wi: pallas_rms_norm_fp8_quant(
+                xi, wi, eps=1e-6, transposed_scale=True, interpret=True
+            )
+        )(x, w_1d)
+        assert not any(
+            e.primitive.name == "reshape" and e.invars[0].aval.shape == (k_dim,)
+            for e in jaxpr_plain.jaxpr.eqns
+        )
+
+        jaxpr_fused = jax.make_jaxpr(
+            lambda xi, ri, wi: pallas_rms_norm_fp8_quant(
+                xi, wi, eps=1e-6, residual=ri, transposed_scale=True, interpret=True
+            )
+        )(x, res, w_1d)
+        assert not any(
+            e.primitive.name == "reshape" and e.invars[0].aval.shape == (k_dim,)
+            for e in jaxpr_fused.jaxpr.eqns
+        )
+
+        xq, xs = pallas_rms_norm_fp8_quant(
+            x, w_1d, eps=1e-6, transposed_scale=True, interpret=True
+        )
+        xq_2d, xs_2d = pallas_rms_norm_fp8_quant(
+            x, w_1d.reshape(1, k_dim), eps=1e-6, transposed_scale=True, interpret=True
+        )
+        np.testing.assert_array_equal(np.asarray(xq), np.asarray(xq_2d))
+        np.testing.assert_array_equal(np.asarray(xs), np.asarray(xs_2d))
+
+        fxq, fxs, fnr = pallas_rms_norm_fp8_quant(
+            x, w_1d, eps=1e-6, residual=res, transposed_scale=True, interpret=True
+        )
+        fxq_2d, fxs_2d, fnr_2d = pallas_rms_norm_fp8_quant(
+            x,
+            w_1d.reshape(1, k_dim),
+            eps=1e-6,
+            residual=res,
+            transposed_scale=True,
+            interpret=True,
+        )
+        np.testing.assert_array_equal(np.asarray(fnr), np.asarray(fnr_2d))
+        np.testing.assert_array_equal(np.asarray(fxq), np.asarray(fxq_2d))
+        np.testing.assert_array_equal(np.asarray(fxs), np.asarray(fxs_2d))
+
+        if k_dim == 5120 and batch in (1, 8):
+            cos_sin = build_rope_cache(64, 128)
+            pos = jnp.arange(batch, dtype=jnp.int32)
+            qw = jnp.ones((128,), dtype=jnp.bfloat16)
+            kw = jnp.ones((128,), dtype=jnp.bfloat16)
+            jaxpr_qkv = jax.make_jaxpr(
+                lambda qkv_i, qwi, kwi: pallas_qkv_norm_rope_pack(
+                    qkv_i,
+                    pos,
+                    cos_sin,
+                    qwi,
+                    kwi,
+                    jnp.float8_e4m3fn,
+                    num_q_heads=32,
+                    num_kv_heads=4,
+                    interpret=True,
+                )
+            )(x, qw, kw)
+            assert not any(
+                e.primitive.name == "reshape" and e.invars[0].aval.shape == (128,)
+                for e in jaxpr_qkv.jaxpr.eqns
+            )
 
 
 class TestPrefillKernels:
@@ -2800,6 +2944,161 @@ class TestDecodeMatmulPath:
         np.testing.assert_array_equal(np.asarray(exact_gq), np.asarray(ref_gq))
         np.testing.assert_array_equal(np.asarray(exact_gs.T), np.asarray(ref_gs))
 
+    @pytest.mark.parametrize("batch", [1, 5, 8, 16, 96, 192, 313, 320])
+    def test_pallas_fp8_gate_up_swiglu_quant_interpret(self, batch: int) -> None:
+        from jax._src.pallas.mosaic.interpret import interpret_pallas_call
+        from jax.experimental.pallas import tpu as pltpu
+
+        from resin.backend.tpu.kernels import (
+            fp8_matmul_prequantized,
+            pallas_fp8_gate_up_swiglu,
+            pallas_fp8_gate_up_swiglu_quant,
+            quantize_fp8_act,
+            quantize_fp8_weight,
+            sharded_fp8_gate_up_swiglu,
+        )
+        from resin.backend.tpu.kernels.fp8_matmul import quantize_fp8_with_absmax
+
+        rng = np.random.default_rng(4200 + batch)
+        ffn, k_dim = (300, 192) if batch in (5, 313) else (1280, 256)
+        x = jnp.asarray(rng.standard_normal((batch, k_dim)) * 0.4, jnp.bfloat16)
+        xq, xs = quantize_fp8_act(x)
+        xs_row = jnp.transpose(xs)
+        w_gate = quantize_fp8_weight(
+            jnp.asarray(rng.standard_normal((ffn, k_dim)) * 0.04, jnp.bfloat16)
+        )
+        w_up = quantize_fp8_weight(
+            jnp.asarray(rng.standard_normal((ffn, k_dim)) * 0.04, jnp.bfloat16)
+        )
+        w_gu_q = jnp.concatenate([w_gate.qvalue, w_up.qvalue], axis=0)
+        w_gu_s = jnp.concatenate([w_gate.scale, w_up.scale], axis=0)
+
+        gq, gs = pallas_fp8_gate_up_swiglu_quant(
+            xq,
+            xs_row,
+            w_gu_q,
+            w_gu_s,
+            transposed_scale=True,
+            interpret=pltpu.InterpretParams(detect_races=True),
+        )
+        assert interpret_pallas_call.races is not None
+        assert not interpret_pallas_call.races.races_found
+
+        assert gq.shape == (batch, ffn)
+        assert gq.dtype == jnp.float8_e4m3fn
+        assert gs.shape == (1, batch)
+        deq_got = np.asarray(
+            gq.astype(jnp.float32) * jnp.transpose(gs), dtype=np.float32
+        )
+
+        unfused_gated, unfused_abs = pallas_fp8_gate_up_swiglu(
+            xq, xs_row, w_gu_q, w_gu_s, interpret=True
+        )
+        unfused_q, unfused_s = quantize_fp8_with_absmax(
+            unfused_gated,
+            jnp.max(unfused_abs, axis=0, keepdims=True),
+            dtype=w_gu_q.dtype,
+            transposed_scale=True,
+            interpret=True,
+        )
+        np.testing.assert_array_equal(np.asarray(gq), np.asarray(unfused_q))
+        np.testing.assert_allclose(
+            np.asarray(gs), np.asarray(unfused_s), rtol=1e-6, atol=0.0
+        )
+
+        gate_f32 = fp8_matmul_prequantized(
+            xq, xs, w_gate.qvalue, w_gate.scale, out_dtype=jnp.float32
+        )
+        up_f32 = fp8_matmul_prequantized(
+            xq, xs, w_up.qvalue, w_up.scale, out_dtype=jnp.float32
+        )
+        ref_swiglu = (jax.nn.silu(gate_f32) * up_f32).astype(jnp.bfloat16)
+        ref_q, ref_s = quantize_fp8_act(ref_swiglu)
+        deq_ref = np.asarray(ref_q.astype(jnp.float32) * ref_s, dtype=np.float32)
+
+        np.testing.assert_allclose(deq_got, deq_ref, rtol=2e-2, atol=4e-2)
+        cos = float(
+            np.dot(deq_got.ravel(), deq_ref.ravel())
+            / (np.linalg.norm(deq_got.ravel()) * np.linalg.norm(deq_ref.ravel()))
+        )
+        assert cos >= 0.9995
+
+        if batch in (1, 8):
+            zero_xq = jnp.zeros_like(xq)
+            zero_xs = jnp.ones((1, batch), dtype=jnp.float32)
+            zq, zs = pallas_fp8_gate_up_swiglu_quant(
+                zero_xq, zero_xs, w_gu_q, w_gu_s, interpret=True
+            )
+            assert not np.any(np.isnan(np.asarray(zq, np.float32)))
+            np.testing.assert_array_equal(
+                np.asarray(zs), np.ones((1, batch), dtype=np.float32)
+            )
+            np.testing.assert_array_equal(
+                np.asarray(zq, np.float32), np.zeros((batch, ffn), dtype=np.float32)
+            )
+
+        if len(jax.devices()) >= 2 and ffn % 256 == 0 and k_dim == 256:
+            mesh = Mesh(np.array(jax.devices()[:2]), ("tp",))
+            half = ffn // 2
+            w_sh_q = jax.device_put(
+                jnp.concatenate(
+                    [
+                        w_gate.qvalue[:half],
+                        w_up.qvalue[:half],
+                        w_gate.qvalue[half:],
+                        w_up.qvalue[half:],
+                    ],
+                    axis=0,
+                ),
+                NamedSharding(mesh, P("tp", None)),
+            )
+            w_sh_s = jax.device_put(
+                jnp.concatenate(
+                    [
+                        w_gate.scale[:half],
+                        w_up.scale[:half],
+                        w_gate.scale[half:],
+                        w_up.scale[half:],
+                    ],
+                    axis=0,
+                ),
+                NamedSharding(mesh, P("tp")),
+            )
+            xq_rep = jax.device_put(xq, NamedSharding(mesh, P(None, None)))
+            xs_rep = jax.device_put(xs_row, NamedSharding(mesh, P(None, None)))
+            sh_gq, sh_gs = sharded_fp8_gate_up_swiglu(
+                xq_rep,
+                xs_rep,
+                w_sh_q,
+                w_sh_s,
+                mesh=mesh,
+                sequence_parallel=False,
+                sync_tp_scale=False,
+                quantize_output=True,
+                backend="pallas",
+                interpret=True,
+            )
+            assert sh_gs is not None and sh_gs.shape == (2, batch)
+            sh_deq = np.concatenate(
+                [
+                    np.asarray(
+                        sh_gq[:, :half].astype(jnp.float32) * sh_gs[0:1].T,
+                        dtype=np.float32,
+                    ),
+                    np.asarray(
+                        sh_gq[:, half:].astype(jnp.float32) * sh_gs[1:2].T,
+                        dtype=np.float32,
+                    ),
+                ],
+                axis=-1,
+            )
+            ref_f32 = np.asarray(jax.nn.silu(gate_f32) * up_f32, dtype=np.float32)
+            sh_cos = float(
+                np.dot(sh_deq.ravel(), ref_f32.ravel())
+                / (np.linalg.norm(sh_deq.ravel()) * np.linalg.norm(ref_f32.ravel()))
+            )
+            assert sh_cos >= 0.999
+
     def test_quantize_fp8_with_absmax_k_tiling_and_xla_fallback(self) -> None:
         from resin.backend.tpu.kernels import quantize_fp8_act
         from resin.backend.tpu.kernels.fp8_matmul import quantize_fp8_with_absmax
@@ -3291,22 +3590,24 @@ class TestDecodeMatmulPath:
             sharded_fp8_row_matmul_async_ar,
         )
 
-        # VMEM audit across all 12 Qwen3-32B tp=2 decode buckets on o_proj and down_proj.
+        # VMEM audit across all Qwen3-32B tp=2 decode buckets (including <8 padded) on o_proj and down_proj.
         vmem_budget_bytes = 40 * 1024 * 1024
-        decode_buckets = (8, 16, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320)
+        decode_buckets = (1, 2, 4, 8, 16, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320)
         for bs in decode_buckets:
             for n_out_dim, k_local in ((5120, 4096), (5120, 12800)):
                 tiles = get_async_ar_tile_sizes(bs, n_out_dim, k_local)
                 n_out = n_out_dim // tiles.out_block_size
                 assert n_out >= 4
-                vmem_bytes = estimate_async_ar_vmem_bytes(
-                    tiles.batch_block_size,
-                    tiles.out_block_size,
-                    tiles.in_block_size,
-                    n_out,
-                    min(tiles.w_buffer_count, n_out),
-                )
-                assert vmem_bytes <= vmem_budget_bytes
+                for fuse_nq in (False, True):
+                    vmem_bytes = estimate_async_ar_vmem_bytes(
+                        tiles.batch_block_size,
+                        tiles.out_block_size,
+                        tiles.in_block_size,
+                        n_out,
+                        min(tiles.w_buffer_count, n_out),
+                        fuse_norm_quant=fuse_nq,
+                    )
+                    assert vmem_bytes <= vmem_budget_bytes
 
         devices = jax.devices()
         if len(devices) < 2:
@@ -3467,6 +3768,547 @@ class TestDecodeMatmulPath:
             interpret=True,
         )
         np.testing.assert_array_equal(np.asarray(y1), np.asarray(y_ref_chain))
+
+    @pytest.mark.parametrize("batch", [1, 8, 16, 64, 89, 96, 128, 192, 224, 313, 320])
+    @pytest.mark.parametrize("n_dim,k_global", [(256, 256), (512, 256), (384, 256)])
+    def test_async_ar_fused_add_rms_norm_fp8_quant_interpret(
+        self, batch: int, n_dim: int, k_global: int
+    ) -> None:
+        from unittest import mock
+
+        from jax._src.pallas.mosaic.interpret import interpret_pallas_call
+        from jax.experimental import pallas as pl
+        from jax.experimental.pallas import tpu as pltpu
+
+        from resin.backend.tpu.kernels import (
+            estimate_async_ar_vmem_bytes,
+            fp8_matmul_prequantized,
+            fused_add_rms_norm_fp8_quant,
+            get_async_ar_tile_sizes,
+            pallas_fp8_row_matmul_async_ar,
+            quantize_fp8_act,
+            quantize_fp8_weight,
+            sharded_fp8_row_matmul_async_ar,
+        )
+        from resin.backend.tpu.kernels._rpa_v3_pallas import align_to
+
+        if batch in (64, 96, 128, 192, 224, 320) and (n_dim, k_global) != (512, 256):
+            return
+
+        if batch == 320 and (n_dim, k_global) == (512, 256):
+            for out_dim, k_loc in ((5120, 4096), (5120, 12800)):
+                t_qwen = get_async_ar_tile_sizes(320, out_dim, k_loc)
+                n_out_q = out_dim // t_qwen.out_block_size
+                v_bytes = estimate_async_ar_vmem_bytes(
+                    t_qwen.batch_block_size,
+                    t_qwen.out_block_size,
+                    t_qwen.in_block_size,
+                    n_out_q,
+                    min(t_qwen.w_buffer_count, n_out_q),
+                    fuse_norm_quant=True,
+                )
+                assert v_bytes <= 40 * 1024 * 1024
+
+        devices = jax.devices()
+        if len(devices) < 2:
+            pytest.skip("requires at least 2 devices for tp=2 async all-reduce")
+
+        mesh = make_mesh(2, devices[:2])
+        row_sharding = NamedSharding(mesh, P(None, "tp"))
+        rep_sharding = NamedSharding(mesh, P())
+        rng = np.random.default_rng(7100 + batch * 13 + n_dim)
+
+        x_bf16 = jax.device_put(
+            jnp.asarray(rng.standard_normal((batch, k_global)) * 0.4, jnp.bfloat16),
+            row_sharding,
+        )
+        res_bf16 = jax.device_put(
+            jnp.asarray(rng.standard_normal((batch, n_dim)) * 0.4, jnp.bfloat16),
+            rep_sharding,
+        )
+        norm_w = jax.device_put(
+            jnp.asarray(rng.uniform(0.5, 1.5, size=(n_dim,)), jnp.bfloat16),
+            rep_sharding,
+        )
+        w = quantize_fp8_weight(
+            jnp.asarray(rng.standard_normal((n_dim, k_global)) * 0.03, jnp.bfloat16)
+        )
+        wq = jax.device_put(w.qvalue, row_sharding)
+        ws = jax.device_put(w.scale, rep_sharding)
+
+        def _quant_per_die(x_sh: jax.Array) -> tuple[jax.Array, jax.Array]:
+            def _lq(xl: jax.Array) -> tuple[jax.Array, jax.Array]:
+                ql, sl = quantize_fp8_act(xl, tp_axis="tp", sync_tp_scale=False)
+                return ql, jnp.transpose(sl.reshape(batch, 1))
+
+            return jax.shard_map(
+                _lq,
+                mesh=mesh,
+                in_specs=P(None, "tp"),
+                out_specs=(P(None, "tp"), P("tp", None)),
+                check_vma=False,
+            )(x_sh)
+
+        xq, xs = _quant_per_die(x_bf16)
+        tiles = Fp8MatmulTileSizes(align_to(max(8, batch), 8), 128, 128, 2)
+        interp_params = pltpu.InterpretParams(detect_races=True)
+
+        with mock.patch(
+            "resin.backend.tpu.kernels.collective_fp8_matmul.pl.pallas_call",
+            wraps=pl.pallas_call,
+        ) as ar_pallas_spy:
+            xq_got, xs_got, res_got = sharded_fp8_row_matmul_async_ar(
+                xq,
+                wq,
+                ws,
+                mesh=mesh,
+                x_scale=xs,
+                sync_tp_scale=False,
+                residual=res_bf16,
+                norm_weight=norm_w,
+                eps=1e-6,
+                quantize_output_dtype=jnp.float8_e4m3fn,
+                transposed_scale=True,
+                tile_sizes=tiles,
+                backend="pallas",
+                interpret=interp_params,
+            )
+        ar_names = [
+            str(call.kwargs.get("name", "")) for call in ar_pallas_spy.call_args_list
+        ]
+        if batch <= 96:
+            assert len(ar_names) == 1
+            assert ar_names[0].endswith("_add_norm_q")
+            assert interpret_pallas_call.races is not None
+            assert not interpret_pallas_call.races.races_found
+        else:
+            assert len(ar_names) == 2
+            assert not ar_names[0].endswith("_add_norm_q")
+            assert ar_names[1].startswith("fused_add_rms_norm_fp8_quant_")
+
+        delta_ref = sharded_fp8_row_matmul_async_ar(
+            xq,
+            wq,
+            ws,
+            mesh=mesh,
+            x_scale=xs,
+            sync_tp_scale=False,
+            tile_sizes=tiles,
+            backend="pallas",
+            interpret=True,
+        )
+        xq_ref, xs_ref, res_ref = jax.shard_map(
+            lambda dl, rl, nw: fused_add_rms_norm_fp8_quant(
+                dl, rl, nw, 1e-6, transposed_scale=True, interpret=True
+            ),
+            mesh=mesh,
+            in_specs=(P(None, None), P(None, None), P()),
+            out_specs=(P(None, None), P(None, None), P(None, None)),
+            check_vma=False,
+        )(delta_ref, res_bf16, norm_w)
+
+        np.testing.assert_array_equal(
+            np.asarray(res_got.addressable_shards[0].data),
+            np.asarray(res_got.addressable_shards[1].data),
+        )
+        np.testing.assert_array_equal(
+            np.asarray(xq_got.addressable_shards[0].data),
+            np.asarray(xq_got.addressable_shards[1].data),
+        )
+
+        k_half = k_global // 2
+        d0 = fp8_matmul_prequantized(
+            xq[:, :k_half], xs[0].reshape(batch, 1), w.qvalue[:, :k_half], w.scale
+        )
+        d1 = fp8_matmul_prequantized(
+            xq[:, k_half:], xs[1].reshape(batch, 1), w.qvalue[:, k_half:], w.scale
+        )
+        exact_next_res = (
+            d0.astype(jnp.float32)
+            + d1.astype(jnp.float32)
+            + res_bf16.astype(jnp.float32)
+        ).astype(jnp.bfloat16)
+        np.testing.assert_allclose(
+            np.asarray(res_got, np.float32),
+            np.asarray(exact_next_res, np.float32),
+            rtol=1e-2,
+            atol=2e-3,
+        )
+        np.testing.assert_array_equal(np.asarray(res_got), np.asarray(res_ref))
+        np.testing.assert_array_equal(np.asarray(xs_got), np.asarray(xs_ref))
+        np.testing.assert_array_equal(np.asarray(xq_got), np.asarray(xq_ref))
+
+        if batch == 8 and (n_dim, k_global) == (256, 256):
+            fb_q, fb_s, fb_r = sharded_fp8_row_matmul_async_ar(
+                xq,
+                wq,
+                ws,
+                mesh=mesh,
+                x_scale=xs,
+                sync_tp_scale=False,
+                residual=res_bf16,
+                norm_weight=norm_w,
+                eps=1e-6,
+                quantize_output_dtype=jnp.float8_e4m3fn,
+                transposed_scale=True,
+                backend="xla",
+            )
+            np.testing.assert_allclose(
+                np.asarray(fb_r, np.float32),
+                np.asarray(res_got, np.float32),
+                rtol=1e-2,
+                atol=1e-2,
+            )
+            assert fb_q.shape == (batch, n_dim)
+            assert fb_s.shape == (1, batch)
+
+            big_tiles = Fp8MatmulTileSizes(128, 128, 128, 2)
+            with mock.patch(
+                "resin.backend.tpu.kernels.collective_fp8_matmul.pl.pallas_call",
+                wraps=pl.pallas_call,
+            ) as big_tile_spy:
+                bt_q, bt_s, bt_r = sharded_fp8_row_matmul_async_ar(
+                    xq,
+                    wq,
+                    ws,
+                    mesh=mesh,
+                    x_scale=xs,
+                    sync_tp_scale=False,
+                    residual=res_bf16,
+                    norm_weight=norm_w,
+                    eps=1e-6,
+                    quantize_output_dtype=jnp.float8_e4m3fn,
+                    transposed_scale=True,
+                    tile_sizes=big_tiles,
+                    backend="pallas",
+                    interpret=True,
+                )
+            big_names = [
+                str(call.kwargs.get("name", "")) for call in big_tile_spy.call_args_list
+            ]
+            assert len(big_names) == 2
+            assert not big_names[0].endswith("_add_norm_q")
+            assert big_names[1].startswith("fused_add_rms_norm_fp8_quant_")
+            np.testing.assert_array_equal(np.asarray(bt_r), np.asarray(res_ref))
+            np.testing.assert_array_equal(np.asarray(bt_s), np.asarray(xs_ref))
+            np.testing.assert_array_equal(np.asarray(bt_q), np.asarray(xq_ref))
+
+            with pytest.raises(ValueError, match="<= 96"):
+                jax.shard_map(
+                    lambda xql, xsl, wql, wsl, rl, nwl: pallas_fp8_row_matmul_async_ar(
+                        xql,
+                        xsl,
+                        wql,
+                        wsl,
+                        residual=rl,
+                        norm_weight=nwl,
+                        quantize_output_dtype=jnp.float8_e4m3fn,
+                        tile_sizes=big_tiles,
+                        interpret=True,
+                    ),
+                    mesh=mesh,
+                    in_specs=(
+                        P(None, "tp"),
+                        P("tp", None),
+                        P(None, "tp"),
+                        P(),
+                        P(None, None),
+                        P(),
+                    ),
+                    out_specs=(P(None, None), P(None, None), P(None, None)),
+                    check_vma=False,
+                )(xq, xs, wq, ws, res_bf16, norm_w)
+
+    def test_async_row_all_reduce_vmem_limit_tile_validation_and_fallbacks(
+        self,
+    ) -> None:
+        from unittest import mock
+
+        from resin.backend.tpu.kernels import (
+            MatmulBackend,
+            estimate_async_ar_vmem_bytes,
+            get_async_ar_tile_sizes,
+            pallas_fp8_row_matmul_async_ar,
+            quantize_fp8_act,
+            sharded_fp8_row_matmul_async_ar,
+        )
+        from resin.backend.tpu.kernels.collective_fp8_matmul import (
+            _fp8_row_matmul_async_ar_kernel,
+        )
+
+        devices = jax.devices()
+        if len(devices) < 2:
+            pytest.skip("requires at least 2 devices for tp=2 async all-reduce")
+
+        mesh_tp2 = make_mesh(2, devices[:2])
+        mesh_tp1 = make_mesh(1, devices[:1])
+        rng = np.random.default_rng(2027)
+
+        # 1. Dynamic vmem_limit_bytes sizing (estimate + 4 MiB slack, [8 MiB, 48 MiB] clamp).
+        captured_limits: list[int | None] = []
+
+        def _spy_pallas_call(
+            *args: object,
+            out_shape: jax.ShapeDtypeStruct,
+            compiler_params: object = None,
+            **kwargs: object,
+        ):
+            captured_limits.append(getattr(compiler_params, "vmem_limit_bytes", None))
+            return lambda *k_args: jnp.zeros(out_shape.shape, dtype=out_shape.dtype)
+
+        with (
+            mock.patch(
+                "resin.backend.tpu.kernels.collective_fp8_matmul.get_tpu_version",
+                return_value=7,
+            ),
+            mock.patch(
+                "resin.backend.tpu.kernels.collective_fp8_matmul.pl.pallas_call",
+                side_effect=_spy_pallas_call,
+            ),
+            mock.patch(
+                "resin.backend.tpu.kernels.collective_fp8_matmul.pltpu.with_memory_space_constraint",
+                side_effect=lambda arr, _ms: arr,
+            ),
+        ):
+            for bs, n_dim, k_local, tiles_override, exact_clamp in (
+                (8, 256, 128, None, 8 * 1024 * 1024),  # tiny -> 8 MiB floor
+                (160, 5120, 4096, None, None),  # o_proj B=160 (~19.07 MiB)
+                (320, 5120, 4096, None, None),  # o_proj B=320 (~24.64 MiB)
+                (160, 5120, 12800, None, None),  # down_proj B=160 (~29.56 MiB)
+                (320, 5120, 12800, None, None),  # down_proj B=320 (~36.04 MiB)
+                (
+                    320,
+                    4096,
+                    9216,
+                    Fp8MatmulTileSizes(320, 1024, 9216, 4),
+                    48 * 1024 * 1024,
+                ),  # 46.33 MiB + 4 MiB -> clamped to 48 MiB
+            ):
+                captured_limits.clear()
+                eff = (
+                    get_async_ar_tile_sizes(bs, n_dim, k_local)
+                    if tiles_override is None
+                    else tiles_override
+                )
+                n_out = n_dim // eff.out_block_size
+                est = estimate_async_ar_vmem_bytes(
+                    eff.batch_block_size,
+                    eff.out_block_size,
+                    eff.in_block_size,
+                    n_out,
+                    min(eff.w_buffer_count, n_out),
+                )
+                expected_limit = min(
+                    max(est + 4 * 1024 * 1024, 8 * 1024 * 1024), 48 * 1024 * 1024
+                )
+
+                @jax.jit
+                def _trace_vmem() -> jax.Array:
+                    xq = jnp.zeros((bs, 2 * k_local), jnp.float8_e4m3fn)
+                    xs = jnp.ones((2, bs), jnp.float32)
+                    wq = jnp.zeros((n_dim, 2 * k_local), jnp.float8_e4m3fn)
+                    ws = jnp.ones((n_dim,), jnp.float32)
+                    return jax.shard_map(
+                        lambda xql, xsl, wql, wsl: pallas_fp8_row_matmul_async_ar(
+                            xql, xsl, wql, wsl, tile_sizes=tiles_override
+                        ),
+                        mesh=mesh_tp2,
+                        in_specs=(P(None, "tp"), P("tp", None), P(None, "tp"), P()),
+                        out_specs=P(None, None),
+                        check_vma=False,
+                    )(xq, xs, wq, ws)
+
+                _ = _trace_vmem.lower()
+                assert captured_limits == [expected_limit]
+                if exact_clamp is not None:
+                    assert captured_limits == [exact_clamp]
+                if tiles_override is None and n_dim == 5120:
+                    assert expected_limit < 40 * 1024 * 1024
+
+        # 2. Explicit tile_sizes VMEM > 48 MiB and geometry validation.
+        strict_backends: tuple[MatmulBackend, ...] = ("auto", "pallas")
+        for bad_tiles in (
+            Fp8MatmulTileSizes(320, 2048, 12800, 2),  # > 48 MiB VMEM
+            Fp8MatmulTileSizes(8, 100, 128, 2),  # unaligned out_block
+            Fp8MatmulTileSizes(0, 128, 128, 2),  # non-positive batch_block
+            Fp8MatmulTileSizes(8, 128, 128, 1),  # w_buffer_count < 2
+            Fp8MatmulTileSizes(8, 256, 128, 2),  # n_out == 1 for N=256
+            Fp8MatmulTileSizes(8, 128, 128, 2),  # multi-K tile for local_k=256
+        ):
+            n_bad = 4096 if bad_tiles.out_block_size == 2048 else 256
+            k_local_bad = (
+                12800
+                if bad_tiles.in_block_size == 12800
+                else (256 if bad_tiles == Fp8MatmulTileSizes(8, 128, 128, 2) else 128)
+            )
+            bs_bad = max(8, bad_tiles.batch_block_size)
+            xq_b = jnp.zeros((bs_bad, 2 * k_local_bad), jnp.float8_e4m3fn)
+            xs_b = jnp.ones((2, bs_bad), jnp.float32)
+            wq_b = jnp.zeros((n_bad, 2 * k_local_bad), jnp.float8_e4m3fn)
+            ws_b = jnp.ones((n_bad,), jnp.float32)
+            for be in strict_backends:
+                with pytest.raises(ValueError):
+                    jax.jit(
+                        lambda: sharded_fp8_row_matmul_async_ar(
+                            xq_b,
+                            wq_b,
+                            ws_b,
+                            mesh=mesh_tp2,
+                            x_scale=xs_b,
+                            sync_tp_scale=False,
+                            tile_sizes=bad_tiles,
+                            backend=be,
+                            interpret=True,
+                        )
+                    ).lower()
+
+        # 3. Consistent tp != 2 and unsupported-platform fallbacks (with and without tile_sizes).
+        x_tp = jnp.asarray(rng.standard_normal((8, 256)) * 0.3, jnp.bfloat16)
+        w_tp = quantize_fp8_weight(
+            jnp.asarray(rng.standard_normal((256, 256)) * 0.03, jnp.bfloat16)
+        )
+        ref_tp = xla_fp8_matmul(x_tp, w_tp.qvalue, w_tp.scale)
+
+        for tiles_arg in (None, Fp8MatmulTileSizes(8, 128, 128, 2)):
+            # tp=1 + backend="auto" falls back cleanly whether or not tile_sizes is passed.
+            y_tp1_auto = sharded_fp8_row_matmul_async_ar(
+                jax.device_put(x_tp, NamedSharding(mesh_tp1, P(None, "tp"))),
+                jax.device_put(w_tp.qvalue, NamedSharding(mesh_tp1, P(None, "tp"))),
+                jax.device_put(w_tp.scale, NamedSharding(mesh_tp1, P())),
+                mesh=mesh_tp1,
+                tile_sizes=tiles_arg,
+                backend="auto",
+                interpret=True,
+            )
+            np.testing.assert_allclose(
+                np.asarray(y_tp1_auto, np.float32),
+                np.asarray(ref_tp, np.float32),
+                rtol=1e-2,
+                atol=2e-2,
+            )
+
+            # tp=1 + backend="pallas" raises ValueError whether or not tile_sizes is passed.
+            with pytest.raises(ValueError, match="tp == 2"):
+                sharded_fp8_row_matmul_async_ar(
+                    jax.device_put(x_tp, NamedSharding(mesh_tp1, P(None, "tp"))),
+                    jax.device_put(w_tp.qvalue, NamedSharding(mesh_tp1, P(None, "tp"))),
+                    jax.device_put(w_tp.scale, NamedSharding(mesh_tp1, P())),
+                    mesh=mesh_tp1,
+                    tile_sizes=tiles_arg,
+                    backend="pallas",
+                    interpret=True,
+                )
+
+            # Unsupported platform (tpu_version=0, interpret=False) on tp=2:
+            # backend="auto" falls back cleanly; backend="pallas" raises ValueError.
+            with mock.patch(
+                "resin.backend.tpu.kernels.collective_fp8_matmul.get_tpu_version",
+                return_value=0,
+            ):
+                y_cpu_auto = sharded_fp8_row_matmul_async_ar(
+                    jax.device_put(x_tp, NamedSharding(mesh_tp2, P(None, "tp"))),
+                    jax.device_put(w_tp.qvalue, NamedSharding(mesh_tp2, P(None, "tp"))),
+                    jax.device_put(w_tp.scale, NamedSharding(mesh_tp2, P())),
+                    mesh=mesh_tp2,
+                    tile_sizes=tiles_arg,
+                    backend="auto",
+                    interpret=False,
+                )
+                np.testing.assert_allclose(
+                    np.asarray(y_cpu_auto, np.float32),
+                    np.asarray(ref_tp, np.float32),
+                    rtol=1e-2,
+                    atol=2e-2,
+                )
+                with pytest.raises(ValueError, match="TPU7x"):
+                    sharded_fp8_row_matmul_async_ar(
+                        jax.device_put(x_tp, NamedSharding(mesh_tp2, P(None, "tp"))),
+                        jax.device_put(
+                            w_tp.qvalue, NamedSharding(mesh_tp2, P(None, "tp"))
+                        ),
+                        jax.device_put(w_tp.scale, NamedSharding(mesh_tp2, P())),
+                        mesh=mesh_tp2,
+                        tile_sizes=tiles_arg,
+                        backend="pallas",
+                        interpret=False,
+                    )
+
+        # n_out == 1 (orig_n = 128, tile_sizes=None): "auto" falls back, "pallas" raises.
+        w_n1 = quantize_fp8_weight(
+            jnp.asarray(rng.standard_normal((128, 256)) * 0.03, jnp.bfloat16)
+        )
+        y_n1_auto = sharded_fp8_row_matmul_async_ar(
+            jax.device_put(x_tp, NamedSharding(mesh_tp2, P(None, "tp"))),
+            jax.device_put(w_n1.qvalue, NamedSharding(mesh_tp2, P(None, "tp"))),
+            jax.device_put(w_n1.scale, NamedSharding(mesh_tp2, P())),
+            mesh=mesh_tp2,
+            backend="auto",
+            interpret=True,
+        )
+        np.testing.assert_allclose(
+            np.asarray(y_n1_auto, np.float32),
+            np.asarray(xla_fp8_matmul(x_tp, w_n1.qvalue, w_n1.scale), np.float32),
+            rtol=1e-2,
+            atol=2e-2,
+        )
+        with pytest.raises(ValueError, match="at least 2 output tiles"):
+            sharded_fp8_row_matmul_async_ar(
+                jax.device_put(x_tp, NamedSharding(mesh_tp2, P(None, "tp"))),
+                jax.device_put(w_n1.qvalue, NamedSharding(mesh_tp2, P(None, "tp"))),
+                jax.device_put(w_n1.scale, NamedSharding(mesh_tp2, P())),
+                mesh=mesh_tp2,
+                backend="pallas",
+                interpret=True,
+            )
+
+        # 4. Direct pallas_fp8_row_matmul_async_ar and kernel body assert axis_size == 2.
+        xq_1, xs_1 = quantize_fp8_act(x_tp[:, :128])
+        with pytest.raises(ValueError, match="mapped axis"):
+            pallas_fp8_row_matmul_async_ar(
+                xq_1, xs_1, w_tp.qvalue[:, :128], w_tp.scale, interpret=True
+            )
+        with pytest.raises(ValueError, match="axis_size"):
+            jax.shard_map(
+                lambda xql, xsl, wql, wsl: pallas_fp8_row_matmul_async_ar(
+                    xql, xsl, wql, wsl, interpret=True
+                ),
+                mesh=mesh_tp1,
+                in_specs=(P(None, "tp"), P(None, None), P(None, "tp"), P()),
+                out_specs=P(None, None),
+                check_vma=False,
+            )(
+                jax.device_put(xq_1, NamedSharding(mesh_tp1, P(None, "tp"))),
+                jax.device_put(xs_1, NamedSharding(mesh_tp1, P(None, None))),
+                jax.device_put(
+                    w_tp.qvalue[:, :128], NamedSharding(mesh_tp1, P(None, "tp"))
+                ),
+                jax.device_put(w_tp.scale, NamedSharding(mesh_tp1, P())),
+            )
+
+        def _bad_kernel(dummy: jax.Array) -> jax.Array:
+            _fp8_row_matmul_async_ar_kernel(
+                *(None,) * 13,
+                out_block=128,
+                n_out=2,
+                n_w_slots=2,
+                tp_axis="tp",
+                eff_reduce=jnp.dtype(jnp.bfloat16),
+                target_out_dtype=jnp.dtype(jnp.bfloat16),
+            )
+            return dummy
+
+        with pytest.raises(ValueError, match="axis_size"):
+            jax.shard_map(
+                _bad_kernel,
+                mesh=mesh_tp1,
+                in_specs=P(None),
+                out_specs=P(None),
+                check_vma=False,
+            )(
+                jax.device_put(
+                    jnp.zeros((1,), jnp.float32), NamedSharding(mesh_tp1, P(None))
+                )
+            )
 
 
 @pytest.mark.skipif(
@@ -5174,6 +6016,200 @@ class TestTpuHardwareMosaic:
                 rtol=1e-2,
                 atol=2e-2,
             )
+
+    def test_qwen3_tp2_mosaic_async_ar_fused_norm_quant_bit_exact_buckets(
+        self,
+    ) -> None:
+        from resin.backend.tpu.kernels import (
+            fused_add_rms_norm_fp8_quant,
+            quantize_fp8_act,
+            sharded_fp8_gate_up_swiglu,
+            sharded_fp8_row_matmul_async_ar,
+        )
+
+        if len(jax.devices()) < 2:
+            pytest.skip("requires 2 TPU cores for tp=2 async all-reduce")
+
+        hidden_size = 5120
+        q_width = 8192
+        ffn_width = 25600
+        rms_eps = 1e-6
+
+        mesh = make_mesh(2)
+        rep = NamedSharding(mesh, P())
+        rep_2d = NamedSharding(mesh, P(None, None))
+        row_sh = NamedSharding(mesh, P(None, "tp"))
+        col_sh = NamedSharding(mesh, P("tp", None))
+        sc_col_sh = NamedSharding(mesh, P("tp"))
+        sc_die_sh = NamedSharding(mesh, P("tp", None))
+        rng = np.random.default_rng(8803)
+
+        w_o = quantize_fp8_weight(
+            jnp.asarray(
+                rng.standard_normal((hidden_size, q_width)) * 0.02, jnp.bfloat16
+            )
+        )
+        w_gu = quantize_fp8_weight(
+            jnp.asarray(
+                rng.standard_normal((2 * ffn_width, hidden_size)) * 0.02, jnp.bfloat16
+            )
+        )
+        w_d = quantize_fp8_weight(
+            jnp.asarray(
+                rng.standard_normal((hidden_size, ffn_width)) * 0.02, jnp.bfloat16
+            )
+        )
+        wo_q = jax.device_put(w_o.qvalue, row_sh)
+        wo_s = jax.device_put(w_o.scale, rep)
+        wgu_q = jax.device_put(w_gu.qvalue, col_sh)
+        wgu_s = jax.device_put(w_gu.scale, sc_col_sh)
+        wd_q = jax.device_put(w_d.qvalue, row_sh)
+        wd_s = jax.device_put(w_d.scale, rep)
+        nw1 = jax.device_put(
+            jnp.asarray(rng.uniform(0.5, 1.5, (hidden_size,)), jnp.bfloat16), rep
+        )
+        nw2 = jax.device_put(
+            jnp.asarray(rng.uniform(0.5, 1.5, (hidden_size,)), jnp.bfloat16), rep
+        )
+
+        def _add_norm_quant(
+            dl: jax.Array, rl: jax.Array, w: jax.Array
+        ) -> tuple[jax.Array, jax.Array, jax.Array]:
+            return jax.shard_map(
+                lambda d, r, nw: fused_add_rms_norm_fp8_quant(
+                    d,
+                    r,
+                    nw,
+                    rms_eps,
+                    dtype=jnp.float8_e4m3fn,
+                    transposed_scale=True,
+                ),
+                mesh=mesh,
+                in_specs=(P(None, None), P(None, None), P()),
+                out_specs=(P(None, None), P(None, None), P(None, None)),
+                check_vma=False,
+            )(dl, rl, w)
+
+        @jax.jit
+        def _quant_per_die(x_bf16_sh: jax.Array) -> tuple[jax.Array, jax.Array]:
+            def _q(xs: jax.Array) -> tuple[jax.Array, jax.Array]:
+                q, s = quantize_fp8_act(xs, dtype=jnp.float8_e4m3fn)
+                return q, jnp.transpose(s)
+
+            return jax.shard_map(
+                _q,
+                mesh=mesh,
+                in_specs=(P(None, "tp"),),
+                out_specs=(P(None, "tp"), P("tp", None)),
+                check_vma=False,
+            )(x_bf16_sh)
+
+        weights_arg = (wo_q, wo_s, nw1, wgu_q, wgu_s, wd_q, wd_s, nw2)
+
+        @functools.partial(jax.jit, static_argnames=("fuse",))
+        def _step_one(
+            w_tup, res_in: jax.Array, aq: jax.Array, as_t: jax.Array, *, fuse: bool
+        ):
+            o_q, o_s, w1, gu_q, gu_s, d_q, d_s, w2 = w_tup
+            if fuse:
+                mq, ms, x = sharded_fp8_row_matmul_async_ar(
+                    aq,
+                    o_q,
+                    o_s,
+                    mesh=mesh,
+                    tp_axis="tp",
+                    x_scale=as_t,
+                    out_dtype=jnp.bfloat16,
+                    residual=res_in,
+                    norm_weight=w1,
+                    eps=rms_eps,
+                    quantize_output_dtype=jnp.float8_e4m3fn,
+                    transposed_scale=True,
+                    collective_id=0,
+                )
+            else:
+                do = sharded_fp8_row_matmul_async_ar(
+                    aq,
+                    o_q,
+                    o_s,
+                    mesh=mesh,
+                    tp_axis="tp",
+                    x_scale=as_t,
+                    out_dtype=jnp.bfloat16,
+                    collective_id=0,
+                )
+                mq, ms, x = _add_norm_quant(do, res_in, w1)
+            dq, ds = sharded_fp8_gate_up_swiglu(
+                mq,
+                ms,
+                gu_q,
+                gu_s,
+                mesh=mesh,
+                sequence_parallel=False,
+                sync_tp_scale=False,
+                quantize_output=True,
+                fuse_quant_epilogue=True,
+                out_dtype=jnp.bfloat16,
+            )
+            if fuse:
+                hq, hs, x = sharded_fp8_row_matmul_async_ar(
+                    dq,
+                    d_q,
+                    d_s,
+                    mesh=mesh,
+                    tp_axis="tp",
+                    x_scale=ds,
+                    out_dtype=jnp.bfloat16,
+                    residual=x,
+                    norm_weight=w2,
+                    eps=rms_eps,
+                    quantize_output_dtype=jnp.float8_e4m3fn,
+                    transposed_scale=True,
+                    collective_id=1,
+                )
+            else:
+                dd = sharded_fp8_row_matmul_async_ar(
+                    dq,
+                    d_q,
+                    d_s,
+                    mesh=mesh,
+                    tp_axis="tp",
+                    x_scale=ds,
+                    out_dtype=jnp.bfloat16,
+                    collective_id=1,
+                )
+                hq, hs, x = _add_norm_quant(dd, x, w2)
+            return mq, ms, hq, hs, x
+
+        for b in (1, 8, 16, 32, 64, 96, 128):
+            res0 = jax.device_put(
+                jnp.asarray(rng.standard_normal((b, hidden_size)) * 0.5, jnp.bfloat16),
+                rep_2d,
+            )
+            a_bf16 = jax.device_put(
+                jnp.asarray(rng.standard_normal((b, q_width)) * 0.25, jnp.bfloat16),
+                row_sh,
+            )
+            aq, as_t = _quant_per_die(a_bf16)
+            as_t = jax.device_put(as_t, sc_die_sh)
+
+            hlo_txt = _step_one.lower(weights_arg, res0, aq, as_t, fuse=True).as_text()
+            if b <= 96:
+                assert "_add_norm_q" in hlo_txt
+            else:
+                assert "_add_norm_q" not in hlo_txt
+
+            xf, xu = res0, res0
+            got = ref = None
+            for _ in range(4):
+                got = _step_one(weights_arg, xf, aq, as_t, fuse=True)
+                ref = _step_one(weights_arg, xu, aq, as_t, fuse=False)
+                xf = got[-1]
+                xu = ref[-1]
+            got = jax.block_until_ready(got)
+            ref = jax.block_until_ready(ref)
+            for g_arr, r_arr in zip(got, ref, strict=True):
+                np.testing.assert_array_equal(np.asarray(g_arr), np.asarray(r_arr))
 
     @staticmethod
     def _make_batched_decode_runners(kv_dtype: jnp.dtype):
@@ -7834,3 +8870,261 @@ class TestBatchedMixedAttention:
             rtol=2e-2,
             atol=2e-2,
         )
+
+
+def test_pallas_fp8_qkv_norm_rope_pack_interpret() -> None:
+    from jax.experimental.pallas import tpu as pltpu
+
+    from resin.backend.tpu.kernels.fp8_matmul import sharded_fp8_matmul
+    from resin.backend.tpu.kernels.norm_rope import (
+        _half_swap_perm,
+        _slice_rope_cache_128,
+        pallas_fp8_qkv_norm_rope_pack,
+        pallas_qkv_norm_rope_pack,
+        sharded_fp8_qkv_norm_rope_pack,
+    )
+
+    rng = np.random.default_rng(20261124)
+    k_dim = 5120
+    num_q_heads_total = 64
+    num_kv_heads_total = 8
+    head_dim = 128
+    max_seq = 512
+    eps = 1e-6
+
+    w_qkv = (
+        rng.standard_normal(
+            ((num_q_heads_total + 2 * num_kv_heads_total) * head_dim, k_dim),
+            dtype=np.float32,
+        )
+        * 0.15
+    )
+    w_q = jnp.asarray(w_qkv, dtype=jnp.float8_e4m3fn)
+    w_scale = jnp.asarray(
+        np.abs(
+            rng.standard_normal(
+                ((num_q_heads_total + 2 * num_kv_heads_total) * head_dim,),
+                dtype=np.float32,
+            )
+        )
+        * 0.03
+        + 1e-3
+    )
+    q_norm_w = jnp.asarray(
+        rng.uniform(0.5, 1.5, size=(head_dim,)).astype(np.float32), dtype=jnp.bfloat16
+    )
+    k_norm_w = jnp.asarray(
+        rng.uniform(0.5, 1.5, size=(head_dim,)).astype(np.float32), dtype=jnp.bfloat16
+    )
+    angles = rng.uniform(-1.0, 1.0, size=(max_seq, head_dim // 2)).astype(np.float32)
+    cos_half = np.cos(angles)
+    sin_half = np.sin(angles)
+    cos_full = jnp.asarray(np.concatenate([cos_half, cos_half], axis=-1), jnp.float32)
+    sin_signed = jnp.asarray(
+        np.concatenate([-sin_half, sin_half], axis=-1), jnp.float32
+    )
+    rope_cache = (cos_full, sin_signed)
+
+    # Local interpret check across aligned and unaligned decode buckets for both
+    # TP=2 (group_size == 2 * num_kv_heads) and TP=1 (group_size == num_kv_heads).
+    for local_q_heads, local_kv_heads in ((32, 4), (64, 8)):
+        local_out_dim = (local_q_heads + 2 * local_kv_heads) * head_dim
+        w_q_local = w_q[:local_out_dim]
+        w_s_local = w_scale[:local_out_dim]
+        for batch in (1, 7, 8, 32, 320):
+            x_q = jnp.asarray(
+                rng.standard_normal((batch, k_dim), dtype=np.float32) * 0.5,
+                dtype=jnp.float8_e4m3fn,
+            )
+            x_scale = jnp.asarray(
+                np.abs(rng.standard_normal((1, batch), dtype=np.float32)) * 0.04 + 1e-3,
+                dtype=jnp.float32,
+            )
+            positions = jnp.asarray(
+                rng.integers(0, max_seq, size=(batch,), dtype=np.int32)
+            )
+            q_fused, kv_fused = pallas_fp8_qkv_norm_rope_pack(
+                x_q,
+                x_scale,
+                w_q_local,
+                w_s_local,
+                positions,
+                rope_cache,
+                q_norm_w,
+                k_norm_w,
+                jnp.float8_e4m3fn,
+                num_q_heads=local_q_heads,
+                num_kv_heads=local_kv_heads,
+                eps=eps,
+                interpret=pltpu.InterpretParams(detect_races=True),
+            )
+            from resin.backend.tpu.kernels.fp8_matmul import pallas_fp8_matmul
+
+            qkv_ref = pallas_fp8_matmul(
+                x_q,
+                w_q_local,
+                w_s_local,
+                x_scale=x_scale,
+                out_dtype=jnp.bfloat16,
+                interpret=True,
+            )
+            q_ref, kv_ref = pallas_qkv_norm_rope_pack(
+                qkv_ref,
+                positions,
+                rope_cache,
+                q_norm_w,
+                k_norm_w,
+                jnp.float8_e4m3fn,
+                num_q_heads=local_q_heads,
+                num_kv_heads=local_kv_heads,
+                eps=eps,
+                interpret=True,
+            )
+            np.testing.assert_array_equal(np.asarray(q_fused), np.asarray(q_ref))
+            np.testing.assert_array_equal(np.asarray(kv_fused), np.asarray(kv_ref))
+
+    # Sharded TP=2 check with hoisted cos_sin_pos + perm_128 + non-uniform fallback.
+    devs = jax.devices()
+    if len(devs) >= 2:
+        mesh = jax.sharding.Mesh(np.array(devs[:2]), ("tp",))
+        rep_spec = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+        col_spec = jax.sharding.NamedSharding(
+            mesh, jax.sharding.PartitionSpec("tp", None)
+        )
+        col_1d_spec = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("tp"))
+        w_q_sharded = jax.device_put(w_q, col_spec)
+        w_s_sharded = jax.device_put(w_scale, col_1d_spec)
+        q_norm_rep = jax.device_put(q_norm_w, rep_spec)
+        k_norm_rep = jax.device_put(k_norm_w, rep_spec)
+        rope_rep = (
+            jax.device_put(cos_full, rep_spec),
+            jax.device_put(sin_signed, rep_spec),
+        )
+        for batch in (1, 8, 32, 320):
+            x_q_rep = jax.device_put(
+                jnp.asarray(
+                    rng.standard_normal((batch, k_dim), dtype=np.float32) * 0.5,
+                    dtype=jnp.float8_e4m3fn,
+                ),
+                rep_spec,
+            )
+            x_s_rep = jax.device_put(
+                jnp.asarray(
+                    np.abs(rng.standard_normal((1, batch), dtype=np.float32)) * 0.04
+                    + 1e-3,
+                    dtype=np.float32,
+                ),
+                rep_spec,
+            )
+            pos_rep = jax.device_put(
+                jnp.asarray(rng.integers(0, max_seq, size=(batch,), dtype=np.int32)),
+                rep_spec,
+            )
+            hoisted_cs = _slice_rope_cache_128(pos_rep, rope_rep)
+            hoisted_perm = _half_swap_perm(128, dtype=jnp.bfloat16)
+
+            q_sharded, kv_sharded = sharded_fp8_qkv_norm_rope_pack(
+                x_q_rep,
+                x_s_rep,
+                w_q_sharded,
+                w_s_sharded,
+                pos_rep,
+                rope_rep,
+                q_norm_rep,
+                k_norm_rep,
+                jnp.float8_e4m3fn,
+                mesh=mesh,
+                num_q_heads=num_q_heads_total,
+                num_kv_heads=num_kv_heads_total,
+                eps=eps,
+                cos_sin_pos=hoisted_cs,
+                perm_128=hoisted_perm,
+                interpret=True,
+            )
+            qkv_sharded_ref = sharded_fp8_matmul(
+                x_q_rep,
+                w_q_sharded,
+                w_s_sharded,
+                jax.sharding.PartitionSpec("tp", None),
+                mesh=mesh,
+                x_scale=x_s_rep,
+                out_dtype=jnp.bfloat16,
+                interpret=True,
+            )
+            q_sharded_ref, kv_sharded_ref = jax.shard_map(
+                lambda qkv_l, p_l, c_l, s_l, qw_l, kw_l: pallas_qkv_norm_rope_pack(
+                    qkv_l,
+                    p_l,
+                    (c_l, s_l),
+                    qw_l,
+                    kw_l,
+                    jnp.float8_e4m3fn,
+                    num_q_heads=num_q_heads_total // 2,
+                    num_kv_heads=num_kv_heads_total // 2,
+                    eps=eps,
+                    interpret=True,
+                ),
+                mesh=mesh,
+                in_specs=(
+                    jax.sharding.PartitionSpec(None, "tp"),
+                    jax.sharding.PartitionSpec(),
+                    jax.sharding.PartitionSpec(),
+                    jax.sharding.PartitionSpec(),
+                    jax.sharding.PartitionSpec(),
+                    jax.sharding.PartitionSpec(),
+                ),
+                out_specs=(
+                    jax.sharding.PartitionSpec("tp", None, None, None, None),
+                    jax.sharding.PartitionSpec(None, "tp", None, None),
+                ),
+                check_vma=False,
+            )(
+                qkv_sharded_ref,
+                pos_rep,
+                rope_rep[0],
+                rope_rep[1],
+                q_norm_rep,
+                k_norm_rep,
+            )
+            np.testing.assert_array_equal(
+                np.asarray(q_sharded), np.asarray(q_sharded_ref)
+            )
+            np.testing.assert_array_equal(
+                np.asarray(kv_sharded), np.asarray(kv_sharded_ref)
+            )
+
+        # Fallback path when group_size is not equal to local_kv_heads or 2*local_kv_heads
+        # (e.g. num_q_heads_total=16, num_kv_heads_total=4 on tp=2 -> local_q=8, local_kv=2, group_size=4 == 2*local_kv;
+        #  for non-matching ratio use num_q_heads_total=24, num_kv_heads_total=4 on tp=2 -> local_q=12, local_kv=2, group_size=6).
+        w_fb = jax.device_put(w_q[: (24 + 2 * 4) * head_dim], col_spec)
+        w_s_fb = jax.device_put(w_scale[: (24 + 2 * 4) * head_dim], col_1d_spec)
+        x_q_fb = jax.device_put(
+            jnp.asarray(
+                rng.standard_normal((8, k_dim), dtype=np.float32) * 0.5,
+                dtype=jnp.float8_e4m3fn,
+            ),
+            rep_spec,
+        )
+        x_s_fb = jax.device_put(
+            jnp.asarray(np.ones((1, 8), dtype=np.float32) * 0.02),
+            rep_spec,
+        )
+        pos_fb = jax.device_put(jnp.arange(8, dtype=jnp.int32), rep_spec)
+        q_fb, kv_fb = sharded_fp8_qkv_norm_rope_pack(
+            x_q_fb,
+            x_s_fb,
+            w_fb,
+            w_s_fb,
+            pos_fb,
+            rope_rep,
+            q_norm_rep,
+            k_norm_rep,
+            jnp.float8_e4m3fn,
+            mesh=mesh,
+            num_q_heads=24,
+            num_kv_heads=4,
+            eps=eps,
+            interpret=True,
+        )
+        assert q_fb.shape == (4, 8, 3, 2, 128)
+        assert kv_fb.shape == (8, 2, 4, 128)
