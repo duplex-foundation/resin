@@ -362,7 +362,7 @@ class TestFp8Weights:
             vocab_size=1024,
             hidden_size=5120,
             intermediate_size=25600,
-            num_hidden_layers=2,
+            num_hidden_layers=3,
             num_attention_heads=64,
             num_key_value_heads=8,
             head_dim=128,
@@ -399,7 +399,7 @@ class TestFp8Weights:
         )
         params = Qwen3Params(
             embed=jax.ShapeDtypeStruct((1024, 5120), jnp.bfloat16, sharding=rep),
-            layers=(lp, lp),
+            layers=(lp, lp, lp),
             norm=jax.ShapeDtypeStruct((5120,), jnp.bfloat16, sharding=rep),
             lm_head=jax.ShapeDtypeStruct((1024, 5120), jnp.bfloat16, sharding=col),
             rope_cache=(
@@ -407,17 +407,11 @@ class TestFp8Weights:
                 jax.ShapeDtypeStruct((4096, 128), jnp.float32, sharding=rep),
             ),
         )
-        spec = KvCacheSpec(2, 8, 128, 256, jnp.float8_e4m3fn)
-        caches = (
-            (
-                jax.ShapeDtypeStruct(
-                    (64, *spec.page_shape(2)), jnp.float8_e4m3fn, sharding=cache_sh
-                ),
-                jax.ShapeDtypeStruct(
-                    (64, *spec.page_shape(2)), jnp.float8_e4m3fn, sharding=cache_sh
-                ),
-            ),
+        spec = KvCacheSpec(3, 8, 128, 256, jnp.float8_e4m3fn)
+        kv_sds = jax.ShapeDtypeStruct(
+            (64, *spec.page_shape(2)), jnp.float8_e4m3fn, sharding=cache_sh
         )
+        caches = ((kv_sds, kv_sds, kv_sds),)
 
         def _iter_outer_eqns(jaxpr_obj):
             jaxpr = jaxpr_obj.jaxpr if hasattr(jaxpr_obj, "jaxpr") else jaxpr_obj
@@ -452,6 +446,10 @@ class TestFp8Weights:
             ),
             mock.patch(
                 "resin.backend.tpu.kernels.fp8_matmul.get_tpu_version", return_value=7
+            ),
+            mock.patch(
+                "resin.backend.tpu.kernels.collective_fp8_matmul.get_tpu_version",
+                return_value=7,
             ),
             mock.patch(
                 "resin.backend.tpu.kernels.ragged_paged_attention.get_tpu_version",
@@ -514,14 +512,79 @@ class TestFp8Weights:
                 )
                 assert sync_prims.count("pmax") == 2 * cfg.num_hidden_layers
 
-            for exp_tokens in (1024, 4096):
+            scoped_vmem_re = re.compile(r"size\\22:\s*([0-9]+)")
+            hbm_colors = (
+                r"\22output_memory_space_colors\22: "
+                r"[{\22color\22:0,\22shape_index\22:[0]},{\22color\22:0,\22shape_index\22:[1]}]"
+            )
+            for exp_tokens in (1024, 2048, 4096):
                 mlir_txt = export.export(
                     jax.jit(per_die_model.hidden_states, donate_argnums=(1,)),
                     platforms=["tpu"],
                 )(params, caches, _inp(exp_tokens)).mlir_module()
                 assert "qkv_norm_rope_pack_512_32_4" in mlir_txt
                 assert "unpack_attn_fp8_quant_512_4096" in mlir_txt
-                assert "fused_add_rms_norm_fp8_quant_256_5120" in mlir_txt
+                if exp_tokens == 1024:
+                    assert "fused_add_rms_norm_fp8_quant_256_5120" in mlir_txt
+                    assert "stablehlo.reduce_scatter" in mlir_txt
+                else:
+                    assert "fused_add2_rms_norm_fp8_quant_256_5120" in mlir_txt
+                    assert "fp8_w8a8_async_rs_1024_1280_4096" in mlir_txt
+                    assert "fp8_w8a8_async_rs_1024_2560_2560" in mlir_txt
+                    assert "stablehlo.reduce_scatter" not in mlir_txt
+                    custom_lines = [
+                        ln for ln in mlir_txt.splitlines() if "tpu_custom_call" in ln
+                    ]
+                    async_rs_lines = [
+                        ln
+                        for ln in custom_lines
+                        if 'kernel_name = "fp8_w8a8_async_rs_' in ln
+                    ]
+                    add2_lines = [
+                        ln
+                        for ln in custom_lines
+                        if 'kernel_name = "fused_add2_rms_norm_fp8_quant_' in ln
+                    ]
+                    fp8_lines = [
+                        ln for ln in custom_lines if 'kernel_name = "fp8_' in ln
+                    ]
+                    assert len(async_rs_lines) == 2 * cfg.num_hidden_layers
+                    assert len(add2_lines) == 2 * cfg.num_hidden_layers - 1
+                    assert all(hbm_colors in ln for ln in async_rs_lines)
+                    assert all(
+                        int(m.group(1)) <= 48 * 1024**2
+                        for ln in fp8_lines
+                        if (m := scoped_vmem_re.search(ln))
+                    )
+                    assert all(
+                        int(m.group(1)) <= 32 * 1024**2
+                        for ln in add2_lines
+                        if (m := scoped_vmem_re.search(ln))
+                    )
+                    assert (
+                        sum(
+                            1
+                            for ln in mlir_txt.splitlines()
+                            if "stablehlo.slice" in ln and "bf16>" in ln
+                        )
+                        == 1
+                    )
+
+            no_async_rs_model = Qwen3Model(
+                cfg,
+                mesh,
+                jnp.float8_e4m3fn,
+                page_tokens=256,
+                prefill_sp_async_rs=False,
+                impl=ragged_paged_attention,
+            )
+            no_async_rs_mlir = export.export(
+                jax.jit(no_async_rs_model.hidden_states, donate_argnums=(1,)),
+                platforms=["tpu"],
+            )(params, caches, _inp(4096)).mlir_module()
+            assert "fused_add_rms_norm_fp8_quant_256_5120" in no_async_rs_mlir
+            assert "fp8_w8a8_async_rs_" not in no_async_rs_mlir
+            assert "stablehlo.reduce_scatter" in no_async_rs_mlir
 
             dec_sync_prims = [
                 e.primitive.name
@@ -700,7 +763,16 @@ class TestFp8Weights:
                     )
                     if mode == "auto"
                     else (
-                        ((8, 8), (16, 16), (96, 96), (160, 160), (320, 320))
+                        (
+                            (1, 1),
+                            (8, 8),
+                            (16, 16),
+                            (96, 96),
+                            (160, 160),
+                            (192, 192),
+                            (256, 256),
+                            (320, 320),
+                        )
                         if mode == "pallas"
                         else ((8, 8), (320, 320))
                     )
@@ -736,7 +808,7 @@ class TestFp8Weights:
                     mlir_txt = exported.mlir_module()
                     assert "tpu_custom_call" in mlir_txt
                     assert "func.func private @_run(" not in mlir_txt
-                    if tokens <= 320:
+                    if tokens <= 320 and (mode == "xla" or sync_tp_scale):
                         assert f"quantize_fp8_with_absmax_{tokens}_2560" in mlir_txt
                         assert (
                             f"quantize_fp8_with_absmax_{tokens}_12800" not in mlir_txt
@@ -749,34 +821,62 @@ class TestFp8Weights:
                         assert "fp8_w8a8_async_ar_" not in mlir_txt
                         assert "stablehlo.all_reduce" in mlir_txt
                     elif mode in ("auto", "pallas") and tokens <= 320:
-                        assert f"fp8_w8a8_async_ar_{tokens}_1280_4096" in mlir_txt
-                        assert f"fp8_w8a8_matmul_{tokens}_1280_5120" in mlir_txt
-                        assert f"fp8_w8a8_async_ar_{tokens}_512_12800_b3" in mlir_txt
+                        padded_b = max(8, ((tokens + 7) // 8) * 8)
+                        o_blk = 640 if padded_b <= 192 else 1280
+                        if padded_b <= 96:
+                            assert (
+                                f"fp8_w8a8_async_ar_{padded_b}_{o_blk}_4096_b3_add_norm_q"
+                                in mlir_txt
+                            )
+                            assert (
+                                f"fp8_w8a8_async_ar_{padded_b}_512_12800_b3_add_norm_q"
+                                in mlir_txt
+                            )
+                            assert (
+                                'kernel_name = "fused_add_rms_norm_fp8_quant_'
+                                not in mlir_txt
+                            )
+                        else:
+                            assert (
+                                f'kernel_name = "fp8_w8a8_async_ar_{padded_b}_{o_blk}_4096_b3"'
+                                in mlir_txt
+                            )
+                            assert (
+                                f'kernel_name = "fused_add_rms_norm_fp8_quant_{padded_b}_5120"'
+                                in mlir_txt
+                            )
+                        assert (
+                            f"fp8_qkv_norm_rope_pack_{padded_b}_1024_5120_b3"
+                            in mlir_txt
+                        )
+                        assert 'kernel_name = "qkv_norm_rope_pack_' not in mlir_txt
+                        assert f"fp8_w8a8_matmul_{padded_b}_" not in mlir_txt
+                        assert (
+                            f'kernel_name = "fp8_w8a8_async_ar_{padded_b}_512_12800_b3"'
+                            in mlir_txt
+                        )
+                        assert mlir_txt.count('kernel_name = "rms_norm_fp8_quant_') <= 1
+                        assert "quantize_fp8_with_absmax_" not in mlir_txt
+                        gu_blk = 1280 if padded_b >= 288 else 640
+                        gu_suffix = "" if padded_b >= 288 else "_b3"
+                        assert (
+                            f"fp8_gate_up_swiglu_quant_{padded_b}_{gu_blk}_5120{gu_suffix}"
+                            in mlir_txt
+                        )
                         scoped_vmem_re = re.compile(r"size\\22:\s*([0-9]+)")
                         custom_calls = [
                             line
                             for line in mlir_txt.splitlines()
                             if "tpu_custom_call" in line
                         ]
-                        for kernel_prefix, max_vmem_bytes in (
-                            (
-                                f'kernel_name = "fp8_gate_up_swiglu_{tokens}_',
-                                36 * 1024**2,
-                            ),
-                            (
-                                f'kernel_name = "quantize_fp8_with_absmax_{tokens}_2560"',
-                                10 * 1024**2,
-                            ),
-                        ):
-                            sizes = [
-                                int(m.group(1))
-                                for line in custom_calls
-                                if kernel_prefix in line
-                                and (m := scoped_vmem_re.search(line))
-                            ]
-                            assert sizes and all(
-                                size <= max_vmem_bytes for size in sizes
-                            )
+                        sizes = [
+                            int(m.group(1))
+                            for line in custom_calls
+                            if f'kernel_name = "fp8_gate_up_swiglu_quant_{padded_b}_'
+                            in line
+                            and (m := scoped_vmem_re.search(line))
+                        ]
+                        assert sizes and all(size <= 46 * 1024**2 for size in sizes)
                         assert "stablehlo.all_reduce" not in mlir_txt
                     elif mode == "auto" and tokens == 384:
                         assert "fp8_w8a8_async_ar_" not in mlir_txt
@@ -787,8 +887,10 @@ class TestFp8Weights:
                     elif mode == "auto" and tokens == 4096:
                         assert "fp8_gate_up_swiglu_1024_1280_5120" in mlir_txt
                         assert "fp8_w8a8_matmul_1024_1280_5120" in mlir_txt
-                        assert "fp8_w8a8_matmul_1024_1280_4096" in mlir_txt
-                        assert "fp8_w8a8_matmul_1024_2560_2560" in mlir_txt
+                        assert "fp8_w8a8_async_rs_1024_1280_4096" in mlir_txt
+                        assert "fp8_w8a8_async_rs_1024_2560_2560" in mlir_txt
+                        assert "fused_add2_rms_norm_fp8_quant_256_5120" in mlir_txt
+                        assert "stablehlo.reduce_scatter" not in mlir_txt
 
     def test_decode_matmul_modes_tp2_vs_tp1_parity_and_zero_pmax(
         self, tmp_path
@@ -894,6 +996,112 @@ class TestFp8Weights:
         np.testing.assert_array_equal(tp2_async_lps, tp2_psum_lps)
         for lps in (tp2_async_lps, _run_mode(2, "xla")):
             np.testing.assert_allclose(lps, tp1_ref, rtol=2e-2, atol=5e-2)
+
+        # Direct full-vocab logit KL budget (<= 0.002) and greedy top-1 parity
+        # across unaligned (1) and aligned (8, 16) decode buckets on TP=2.
+        from resin.backend.tpu.metadata import AttentionMetadata, ModelInputs
+
+        mesh2 = make_mesh(2, devices)
+        m_fused, p_fused = load_model(
+            hd128_dir,
+            mesh2,
+            page_tokens=8,
+            quantization="fp8",
+            kv_dtype=jnp.float8_e4m3fn,
+        )
+        m_fused.decode_matmul_mode = "pallas"
+        m_fused.decode_async_all_reduce = True
+        m_fused._force_fused_qkv_pack_interpret = True
+        m_fused._force_decode_pallas_interpret = True
+        m_fused.impl = _ft.partial(
+            ragged_paged_attention,
+            d_block_sizes=(1, 8, 1, 8),
+            m_block_sizes=(4, 8, 4, 8),
+            interpret=True,
+        )
+
+        m_xla, p_xla = load_model(
+            hd128_dir,
+            mesh2,
+            page_tokens=8,
+            quantization="fp8",
+            kv_dtype=jnp.float8_e4m3fn,
+        )
+        m_xla.decode_matmul_mode = "xla"
+        m_xla.decode_async_all_reduce = False
+        m_xla._force_fused_qkv_pack_interpret = True
+        m_xla.impl = m_fused.impl
+
+        from resin.backend.tpu.arena import KV_PARTITION, KvCacheSpec
+
+        spec = KvCacheSpec(
+            values["num_hidden_layers"],
+            values["num_key_value_heads"],
+            128,
+            8,
+            jnp.float8_e4m3fn,
+        )
+        cache_sh = jax.sharding.NamedSharding(mesh2, KV_PARTITION)
+        rep_sh = jax.sharding.NamedSharding(mesh2, jax.sharding.PartitionSpec())
+        pps = spec.pages_per_seq(32)
+        caches_f = (
+            tuple(
+                jnp.zeros(
+                    (64, *spec.page_shape(2)), dtype=jnp.float8_e4m3fn, device=cache_sh
+                )
+                for _ in range(spec.layers)
+            ),
+        )
+        caches_x = (
+            tuple(
+                jnp.zeros(
+                    (64, *spec.page_shape(2)), dtype=jnp.float8_e4m3fn, device=cache_sh
+                )
+                for _ in range(spec.layers)
+            ),
+        )
+        rng = np.random.default_rng(20261125)
+        for bsz in (1, 8, 16):
+            ids = jax.device_put(
+                jnp.asarray(
+                    rng.integers(0, values["vocab_size"], size=(bsz,), dtype=np.int32)
+                ),
+                rep_sh,
+            )
+            pos = jax.device_put(jnp.zeros((bsz,), dtype=jnp.int32), rep_sh)
+            lidx = jax.device_put(jnp.arange(bsz, dtype=jnp.int32), rep_sh)
+            kv_lens = jax.device_put(jnp.ones((bsz,), dtype=jnp.int32), rep_sh)
+            pages_np = np.zeros((bsz * pps,), dtype=np.int32)
+            pages_np[::pps] = np.arange(1, bsz + 1, dtype=np.int32)
+            pages = jax.device_put(jnp.asarray(pages_np), rep_sh)
+            cu_q = jax.device_put(jnp.arange(bsz + 1, dtype=jnp.int32), rep_sh)
+            dist = jax.device_put(jnp.array([bsz, bsz, bsz], dtype=jnp.int32), rep_sh)
+            inp = ModelInputs(
+                input_ids=ids,
+                positions=pos,
+                logits_indices=lidx,
+                attention=AttentionMetadata(kv_lens, (pages,), cu_q, dist),
+            )
+            hs_f, _ = m_fused.hidden_states(p_fused, caches_f, inp)
+            logits_f = np.asarray(m_fused.logits(p_fused, hs_f), dtype=np.float32)
+            hs_x, _ = m_xla.hidden_states(p_xla, caches_x, inp)
+            logits_x = np.asarray(m_xla.logits(p_xla, hs_x), dtype=np.float32)
+
+            logp_x = np.asarray(jax.nn.log_softmax(logits_x, axis=-1))
+            logp_f = np.asarray(jax.nn.log_softmax(logits_f, axis=-1))
+            kl = float(np.mean(np.sum(np.exp(logp_x) * (logp_x - logp_f), axis=-1)))
+            assert kl <= 0.002, f"bucket={bsz} mean KL {kl:.6f} > 0.002"
+            assert float(np.max(np.abs(logits_f - logits_x))) <= 0.05
+            part_x = np.partition(logits_x, -2, axis=-1)
+            clear_margin = (part_x[:, -1] - part_x[:, -2]) >= 0.05
+            if np.any(clear_margin):
+                top1_agree = float(
+                    np.mean(
+                        logits_f[clear_margin].argmax(axis=-1)
+                        == logits_x[clear_margin].argmax(axis=-1)
+                    )
+                )
+                assert top1_agree >= 0.98, f"bucket={bsz} top1_agree={top1_agree:.4f}"
 
     def test_logits_track_the_reference(self, checkpoint) -> None:
         directory, reference = checkpoint

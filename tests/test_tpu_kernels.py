@@ -1097,6 +1097,65 @@ class TestRpaDecodeBlockSizes:
                 atol=3e-2,
             )
 
+    def test_rpa_v3_case_vmem_limit_capped(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import importlib
+
+        from jax._src import tpu_info
+        from jax.experimental import pallas as pl
+
+        rpa_mod = importlib.import_module(
+            "resin.backend.tpu.kernels.ragged_paged_attention"
+        )
+        v7x_info = tpu_info.get_tpu_info_for_chip(tpu_info.ChipVersion("7x"), 1)
+        assert v7x_info.vmem_capacity_bytes == 64 * 1024 * 1024
+
+        captured_calls: list[tuple[str, int | None]] = []
+        orig_pallas_call = pl.pallas_call
+
+        def _spy_pallas_call(*args: Any, **kwargs: Any) -> Any:
+            cp = kwargs.get("compiler_params")
+            captured_calls.append(
+                (kwargs.get("name", ""), getattr(cp, "vmem_limit_bytes", None))
+            )
+            return orig_pallas_call(*args, **kwargs)
+
+        monkeypatch.setattr(rpa_mod, "get_tpu_version", lambda: 7)
+        monkeypatch.setattr(rpa_mod.pltpu, "get_tpu_info", lambda: v7x_info)
+        monkeypatch.setattr(pl, "pallas_call", _spy_pallas_call)
+
+        cache = jax.ShapeDtypeStruct(
+            get_kv_cache_shape(64, 256, 2, 128, jnp.float8_e4m3fn), jnp.float8_e4m3fn
+        )
+        q = jax.ShapeDtypeStruct((8, 16, 128), jnp.bfloat16)
+        k = jax.ShapeDtypeStruct((8, 2, 128), jnp.float8_e4m3fn)
+        v = jax.ShapeDtypeStruct((8, 2, 128), jnp.float8_e4m3fn)
+        kv_lens = jax.ShapeDtypeStruct((8,), jnp.int32)
+        page_indices = jax.ShapeDtypeStruct((8 * 36,), jnp.int32)
+        cu_q_lens = jax.ShapeDtypeStruct((9,), jnp.int32)
+        dist = jax.ShapeDtypeStruct((3,), jnp.int32)
+
+        _ = jax.make_jaxpr(
+            lambda q_i, k_i, v_i, c_i, kl_i, pi_i, cq_i, d_i: (
+                rpa_mod.ragged_paged_attention(
+                    q_i, k_i, v_i, c_i, kl_i, pi_i, cq_i, d_i, sm_scale=128**-0.5
+                )
+            )
+        )(q, k, v, cache, kv_lens, page_indices, cu_q_lens, dist)
+
+        rpad_calls = [
+            (name, vmem) for name, vmem in captured_calls if name.startswith("RPAd-")
+        ]
+        rpam_calls = [
+            (name, vmem) for name, vmem in captured_calls if name.startswith("RPAm-")
+        ]
+        assert rpad_calls and rpam_calls
+        assert rpad_calls[0][0] == "RPAd-p_256-bq_1_1-bkv_4096_4096"
+        for _name, vmem in rpad_calls + rpam_calls:
+            assert vmem is not None
+            assert 16 * 1024 * 1024 <= vmem <= 24 * 1024 * 1024
+
 
 def _qwix_reference_fp8_w8a8(x: np.ndarray, w: np.ndarray) -> np.ndarray:
     """Independent Qwix symmetric absmax FP8 W8A8 reference (x: [T, K], w: [N, K])."""
@@ -1354,13 +1413,18 @@ class TestFp8Matmul:
             for n_out, n_in in tp2_shapes:
                 assert (batch, n_out, n_in) in _TPU7X_FP8_TUNED_BLOCKS
 
+        for bs in (8, 16, 32, 64, 96, 128, 160, 192):
+            assert get_tuned_block_sizes(
+                bs, 5120, 4096, tpu_version=7, quantize_activation=False
+            ) == Fp8MatmulTileSizes(bs, 640, 4096, 3)
+        for bs in (224, 256, 288, 320):
+            assert get_tuned_block_sizes(
+                bs, 5120, 4096, tpu_version=7, quantize_activation=False
+            ) == Fp8MatmulTileSizes(bs, 1280, 4096, 3)
         for bs in (288, 320):
             assert get_tuned_block_sizes(
                 bs, 5120, 5120, tpu_version=7, quantize_activation=False
             ) == Fp8MatmulTileSizes(bs, 1280, 5120)
-            assert get_tuned_block_sizes(
-                bs, 5120, 4096, tpu_version=7, quantize_activation=False
-            ) == Fp8MatmulTileSizes(bs, 1280, 4096)
             assert get_tuned_block_sizes(
                 bs, 5120, 12800, tpu_version=7, quantize_activation=False
             ) == Fp8MatmulTileSizes(bs, 512, 12800, 3)
@@ -1770,6 +1834,86 @@ class TestNormAndRope:
             )
         finally:
             counter.close()
+
+    @pytest.mark.parametrize("batch", [1, 7, 8, 33, 320])
+    @pytest.mark.parametrize("k_dim", [256, 5120])
+    def test_pallas_rms_norm_fp8_quant_1d_weight(self, batch: int, k_dim: int) -> None:
+        from resin.backend.tpu.kernels.norm_rope import (
+            pallas_qkv_norm_rope_pack,
+            pallas_rms_norm_fp8_quant,
+        )
+
+        rng = np.random.default_rng(1100 + batch * 17 + k_dim)
+        x = jnp.asarray(rng.standard_normal((batch, k_dim)) * 0.4, jnp.bfloat16)
+        res = jnp.asarray(rng.standard_normal((batch, k_dim)) * 0.4, jnp.bfloat16)
+        w_1d = jnp.asarray(rng.uniform(0.5, 1.5, size=(k_dim,)), jnp.bfloat16)
+
+        jaxpr_plain = jax.make_jaxpr(
+            lambda xi, wi: pallas_rms_norm_fp8_quant(
+                xi, wi, eps=1e-6, transposed_scale=True, interpret=True
+            )
+        )(x, w_1d)
+        assert not any(
+            e.primitive.name == "reshape" and e.invars[0].aval.shape == (k_dim,)
+            for e in jaxpr_plain.jaxpr.eqns
+        )
+
+        jaxpr_fused = jax.make_jaxpr(
+            lambda xi, ri, wi: pallas_rms_norm_fp8_quant(
+                xi, wi, eps=1e-6, residual=ri, transposed_scale=True, interpret=True
+            )
+        )(x, res, w_1d)
+        assert not any(
+            e.primitive.name == "reshape" and e.invars[0].aval.shape == (k_dim,)
+            for e in jaxpr_fused.jaxpr.eqns
+        )
+
+        xq, xs = pallas_rms_norm_fp8_quant(
+            x, w_1d, eps=1e-6, transposed_scale=True, interpret=True
+        )
+        xq_2d, xs_2d = pallas_rms_norm_fp8_quant(
+            x, w_1d.reshape(1, k_dim), eps=1e-6, transposed_scale=True, interpret=True
+        )
+        np.testing.assert_array_equal(np.asarray(xq), np.asarray(xq_2d))
+        np.testing.assert_array_equal(np.asarray(xs), np.asarray(xs_2d))
+
+        fxq, fxs, fnr = pallas_rms_norm_fp8_quant(
+            x, w_1d, eps=1e-6, residual=res, transposed_scale=True, interpret=True
+        )
+        fxq_2d, fxs_2d, fnr_2d = pallas_rms_norm_fp8_quant(
+            x,
+            w_1d.reshape(1, k_dim),
+            eps=1e-6,
+            residual=res,
+            transposed_scale=True,
+            interpret=True,
+        )
+        np.testing.assert_array_equal(np.asarray(fnr), np.asarray(fnr_2d))
+        np.testing.assert_array_equal(np.asarray(fxq), np.asarray(fxq_2d))
+        np.testing.assert_array_equal(np.asarray(fxs), np.asarray(fxs_2d))
+
+        if k_dim == 5120 and batch in (1, 8):
+            cos_sin = build_rope_cache(64, 128)
+            pos = jnp.arange(batch, dtype=jnp.int32)
+            qw = jnp.ones((128,), dtype=jnp.bfloat16)
+            kw = jnp.ones((128,), dtype=jnp.bfloat16)
+            jaxpr_qkv = jax.make_jaxpr(
+                lambda qkv_i, qwi, kwi: pallas_qkv_norm_rope_pack(
+                    qkv_i,
+                    pos,
+                    cos_sin,
+                    qwi,
+                    kwi,
+                    jnp.float8_e4m3fn,
+                    num_q_heads=32,
+                    num_kv_heads=4,
+                    interpret=True,
+                )
+            )(x, qw, kw)
+            assert not any(
+                e.primitive.name == "reshape" and e.invars[0].aval.shape == (128,)
+                for e in jaxpr_qkv.jaxpr.eqns
+            )
 
 
 class TestPrefillKernels:
@@ -2800,6 +2944,161 @@ class TestDecodeMatmulPath:
         np.testing.assert_array_equal(np.asarray(exact_gq), np.asarray(ref_gq))
         np.testing.assert_array_equal(np.asarray(exact_gs.T), np.asarray(ref_gs))
 
+    @pytest.mark.parametrize("batch", [1, 5, 8, 16, 96, 192, 313, 320])
+    def test_pallas_fp8_gate_up_swiglu_quant_interpret(self, batch: int) -> None:
+        from jax._src.pallas.mosaic.interpret import interpret_pallas_call
+        from jax.experimental.pallas import tpu as pltpu
+
+        from resin.backend.tpu.kernels import (
+            fp8_matmul_prequantized,
+            pallas_fp8_gate_up_swiglu,
+            pallas_fp8_gate_up_swiglu_quant,
+            quantize_fp8_act,
+            quantize_fp8_weight,
+            sharded_fp8_gate_up_swiglu,
+        )
+        from resin.backend.tpu.kernels.fp8_matmul import quantize_fp8_with_absmax
+
+        rng = np.random.default_rng(4200 + batch)
+        ffn, k_dim = (300, 192) if batch in (5, 313) else (1280, 256)
+        x = jnp.asarray(rng.standard_normal((batch, k_dim)) * 0.4, jnp.bfloat16)
+        xq, xs = quantize_fp8_act(x)
+        xs_row = jnp.transpose(xs)
+        w_gate = quantize_fp8_weight(
+            jnp.asarray(rng.standard_normal((ffn, k_dim)) * 0.04, jnp.bfloat16)
+        )
+        w_up = quantize_fp8_weight(
+            jnp.asarray(rng.standard_normal((ffn, k_dim)) * 0.04, jnp.bfloat16)
+        )
+        w_gu_q = jnp.concatenate([w_gate.qvalue, w_up.qvalue], axis=0)
+        w_gu_s = jnp.concatenate([w_gate.scale, w_up.scale], axis=0)
+
+        gq, gs = pallas_fp8_gate_up_swiglu_quant(
+            xq,
+            xs_row,
+            w_gu_q,
+            w_gu_s,
+            transposed_scale=True,
+            interpret=pltpu.InterpretParams(detect_races=True),
+        )
+        assert interpret_pallas_call.races is not None
+        assert not interpret_pallas_call.races.races_found
+
+        assert gq.shape == (batch, ffn)
+        assert gq.dtype == jnp.float8_e4m3fn
+        assert gs.shape == (1, batch)
+        deq_got = np.asarray(
+            gq.astype(jnp.float32) * jnp.transpose(gs), dtype=np.float32
+        )
+
+        unfused_gated, unfused_abs = pallas_fp8_gate_up_swiglu(
+            xq, xs_row, w_gu_q, w_gu_s, interpret=True
+        )
+        unfused_q, unfused_s = quantize_fp8_with_absmax(
+            unfused_gated,
+            jnp.max(unfused_abs, axis=0, keepdims=True),
+            dtype=w_gu_q.dtype,
+            transposed_scale=True,
+            interpret=True,
+        )
+        np.testing.assert_array_equal(np.asarray(gq), np.asarray(unfused_q))
+        np.testing.assert_allclose(
+            np.asarray(gs), np.asarray(unfused_s), rtol=1e-6, atol=0.0
+        )
+
+        gate_f32 = fp8_matmul_prequantized(
+            xq, xs, w_gate.qvalue, w_gate.scale, out_dtype=jnp.float32
+        )
+        up_f32 = fp8_matmul_prequantized(
+            xq, xs, w_up.qvalue, w_up.scale, out_dtype=jnp.float32
+        )
+        ref_swiglu = (jax.nn.silu(gate_f32) * up_f32).astype(jnp.bfloat16)
+        ref_q, ref_s = quantize_fp8_act(ref_swiglu)
+        deq_ref = np.asarray(ref_q.astype(jnp.float32) * ref_s, dtype=np.float32)
+
+        np.testing.assert_allclose(deq_got, deq_ref, rtol=2e-2, atol=4e-2)
+        cos = float(
+            np.dot(deq_got.ravel(), deq_ref.ravel())
+            / (np.linalg.norm(deq_got.ravel()) * np.linalg.norm(deq_ref.ravel()))
+        )
+        assert cos >= 0.9995
+
+        if batch in (1, 8):
+            zero_xq = jnp.zeros_like(xq)
+            zero_xs = jnp.ones((1, batch), dtype=jnp.float32)
+            zq, zs = pallas_fp8_gate_up_swiglu_quant(
+                zero_xq, zero_xs, w_gu_q, w_gu_s, interpret=True
+            )
+            assert not np.any(np.isnan(np.asarray(zq, np.float32)))
+            np.testing.assert_array_equal(
+                np.asarray(zs), np.ones((1, batch), dtype=np.float32)
+            )
+            np.testing.assert_array_equal(
+                np.asarray(zq, np.float32), np.zeros((batch, ffn), dtype=np.float32)
+            )
+
+        if len(jax.devices()) >= 2 and ffn % 256 == 0 and k_dim == 256:
+            mesh = Mesh(np.array(jax.devices()[:2]), ("tp",))
+            half = ffn // 2
+            w_sh_q = jax.device_put(
+                jnp.concatenate(
+                    [
+                        w_gate.qvalue[:half],
+                        w_up.qvalue[:half],
+                        w_gate.qvalue[half:],
+                        w_up.qvalue[half:],
+                    ],
+                    axis=0,
+                ),
+                NamedSharding(mesh, P("tp", None)),
+            )
+            w_sh_s = jax.device_put(
+                jnp.concatenate(
+                    [
+                        w_gate.scale[:half],
+                        w_up.scale[:half],
+                        w_gate.scale[half:],
+                        w_up.scale[half:],
+                    ],
+                    axis=0,
+                ),
+                NamedSharding(mesh, P("tp")),
+            )
+            xq_rep = jax.device_put(xq, NamedSharding(mesh, P(None, None)))
+            xs_rep = jax.device_put(xs_row, NamedSharding(mesh, P(None, None)))
+            sh_gq, sh_gs = sharded_fp8_gate_up_swiglu(
+                xq_rep,
+                xs_rep,
+                w_sh_q,
+                w_sh_s,
+                mesh=mesh,
+                sequence_parallel=False,
+                sync_tp_scale=False,
+                quantize_output=True,
+                backend="pallas",
+                interpret=True,
+            )
+            assert sh_gs is not None and sh_gs.shape == (2, batch)
+            sh_deq = np.concatenate(
+                [
+                    np.asarray(
+                        sh_gq[:, :half].astype(jnp.float32) * sh_gs[0:1].T,
+                        dtype=np.float32,
+                    ),
+                    np.asarray(
+                        sh_gq[:, half:].astype(jnp.float32) * sh_gs[1:2].T,
+                        dtype=np.float32,
+                    ),
+                ],
+                axis=-1,
+            )
+            ref_f32 = np.asarray(jax.nn.silu(gate_f32) * up_f32, dtype=np.float32)
+            sh_cos = float(
+                np.dot(sh_deq.ravel(), ref_f32.ravel())
+                / (np.linalg.norm(sh_deq.ravel()) * np.linalg.norm(ref_f32.ravel()))
+            )
+            assert sh_cos >= 0.999
+
     def test_quantize_fp8_with_absmax_k_tiling_and_xla_fallback(self) -> None:
         from resin.backend.tpu.kernels import quantize_fp8_act
         from resin.backend.tpu.kernels.fp8_matmul import quantize_fp8_with_absmax
@@ -3291,22 +3590,24 @@ class TestDecodeMatmulPath:
             sharded_fp8_row_matmul_async_ar,
         )
 
-        # VMEM audit across all 12 Qwen3-32B tp=2 decode buckets on o_proj and down_proj.
+        # VMEM audit across all Qwen3-32B tp=2 decode buckets (including <8 padded) on o_proj and down_proj.
         vmem_budget_bytes = 40 * 1024 * 1024
-        decode_buckets = (8, 16, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320)
+        decode_buckets = (1, 2, 4, 8, 16, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320)
         for bs in decode_buckets:
             for n_out_dim, k_local in ((5120, 4096), (5120, 12800)):
                 tiles = get_async_ar_tile_sizes(bs, n_out_dim, k_local)
                 n_out = n_out_dim // tiles.out_block_size
                 assert n_out >= 4
-                vmem_bytes = estimate_async_ar_vmem_bytes(
-                    tiles.batch_block_size,
-                    tiles.out_block_size,
-                    tiles.in_block_size,
-                    n_out,
-                    min(tiles.w_buffer_count, n_out),
-                )
-                assert vmem_bytes <= vmem_budget_bytes
+                for fuse_nq in (False, True):
+                    vmem_bytes = estimate_async_ar_vmem_bytes(
+                        tiles.batch_block_size,
+                        tiles.out_block_size,
+                        tiles.in_block_size,
+                        n_out,
+                        min(tiles.w_buffer_count, n_out),
+                        fuse_norm_quant=fuse_nq,
+                    )
+                    assert vmem_bytes <= vmem_budget_bytes
 
         devices = jax.devices()
         if len(devices) < 2:
@@ -3467,6 +3768,745 @@ class TestDecodeMatmulPath:
             interpret=True,
         )
         np.testing.assert_array_equal(np.asarray(y1), np.asarray(y_ref_chain))
+
+    @pytest.mark.parametrize("batch", [1, 8, 16, 64, 89, 96, 128, 192, 224, 313, 320])
+    @pytest.mark.parametrize("n_dim,k_global", [(256, 256), (512, 256), (384, 256)])
+    def test_async_ar_fused_add_rms_norm_fp8_quant_interpret(
+        self, batch: int, n_dim: int, k_global: int
+    ) -> None:
+        from unittest import mock
+
+        from jax._src.pallas.mosaic.interpret import interpret_pallas_call
+        from jax.experimental import pallas as pl
+        from jax.experimental.pallas import tpu as pltpu
+
+        from resin.backend.tpu.kernels import (
+            estimate_async_ar_vmem_bytes,
+            fp8_matmul_prequantized,
+            fused_add_rms_norm_fp8_quant,
+            get_async_ar_tile_sizes,
+            pallas_fp8_row_matmul_async_ar,
+            quantize_fp8_act,
+            quantize_fp8_weight,
+            sharded_fp8_row_matmul_async_ar,
+        )
+        from resin.backend.tpu.kernels._rpa_v3_pallas import align_to
+
+        if batch in (64, 96, 128, 192, 224, 320) and (n_dim, k_global) != (512, 256):
+            return
+
+        if batch == 320 and (n_dim, k_global) == (512, 256):
+            for out_dim, k_loc in ((5120, 4096), (5120, 12800)):
+                t_qwen = get_async_ar_tile_sizes(320, out_dim, k_loc)
+                n_out_q = out_dim // t_qwen.out_block_size
+                v_bytes = estimate_async_ar_vmem_bytes(
+                    t_qwen.batch_block_size,
+                    t_qwen.out_block_size,
+                    t_qwen.in_block_size,
+                    n_out_q,
+                    min(t_qwen.w_buffer_count, n_out_q),
+                    fuse_norm_quant=True,
+                )
+                assert v_bytes <= 40 * 1024 * 1024
+
+        devices = jax.devices()
+        if len(devices) < 2:
+            pytest.skip("requires at least 2 devices for tp=2 async all-reduce")
+
+        mesh = make_mesh(2, devices[:2])
+        row_sharding = NamedSharding(mesh, P(None, "tp"))
+        rep_sharding = NamedSharding(mesh, P())
+        rng = np.random.default_rng(7100 + batch * 13 + n_dim)
+
+        x_bf16 = jax.device_put(
+            jnp.asarray(rng.standard_normal((batch, k_global)) * 0.4, jnp.bfloat16),
+            row_sharding,
+        )
+        res_bf16 = jax.device_put(
+            jnp.asarray(rng.standard_normal((batch, n_dim)) * 0.4, jnp.bfloat16),
+            rep_sharding,
+        )
+        norm_w = jax.device_put(
+            jnp.asarray(rng.uniform(0.5, 1.5, size=(n_dim,)), jnp.bfloat16),
+            rep_sharding,
+        )
+        w = quantize_fp8_weight(
+            jnp.asarray(rng.standard_normal((n_dim, k_global)) * 0.03, jnp.bfloat16)
+        )
+        wq = jax.device_put(w.qvalue, row_sharding)
+        ws = jax.device_put(w.scale, rep_sharding)
+
+        def _quant_per_die(x_sh: jax.Array) -> tuple[jax.Array, jax.Array]:
+            def _lq(xl: jax.Array) -> tuple[jax.Array, jax.Array]:
+                ql, sl = quantize_fp8_act(xl, tp_axis="tp", sync_tp_scale=False)
+                return ql, jnp.transpose(sl.reshape(batch, 1))
+
+            return jax.shard_map(
+                _lq,
+                mesh=mesh,
+                in_specs=P(None, "tp"),
+                out_specs=(P(None, "tp"), P("tp", None)),
+                check_vma=False,
+            )(x_sh)
+
+        xq, xs = _quant_per_die(x_bf16)
+        tiles = Fp8MatmulTileSizes(align_to(max(8, batch), 8), 128, 128, 2)
+        interp_params = pltpu.InterpretParams(detect_races=True)
+
+        with mock.patch(
+            "resin.backend.tpu.kernels.collective_fp8_matmul.pl.pallas_call",
+            wraps=pl.pallas_call,
+        ) as ar_pallas_spy:
+            xq_got, xs_got, res_got = sharded_fp8_row_matmul_async_ar(
+                xq,
+                wq,
+                ws,
+                mesh=mesh,
+                x_scale=xs,
+                sync_tp_scale=False,
+                residual=res_bf16,
+                norm_weight=norm_w,
+                eps=1e-6,
+                quantize_output_dtype=jnp.float8_e4m3fn,
+                transposed_scale=True,
+                tile_sizes=tiles,
+                backend="pallas",
+                interpret=interp_params,
+            )
+        ar_names = [
+            str(call.kwargs.get("name", "")) for call in ar_pallas_spy.call_args_list
+        ]
+        if batch <= 96:
+            assert len(ar_names) == 1
+            assert ar_names[0].endswith("_add_norm_q")
+            assert interpret_pallas_call.races is not None
+            assert not interpret_pallas_call.races.races_found
+        else:
+            assert len(ar_names) == 2
+            assert not ar_names[0].endswith("_add_norm_q")
+            assert ar_names[1].startswith("fused_add_rms_norm_fp8_quant_")
+
+        delta_ref = sharded_fp8_row_matmul_async_ar(
+            xq,
+            wq,
+            ws,
+            mesh=mesh,
+            x_scale=xs,
+            sync_tp_scale=False,
+            tile_sizes=tiles,
+            backend="pallas",
+            interpret=True,
+        )
+        xq_ref, xs_ref, res_ref = jax.shard_map(
+            lambda dl, rl, nw: fused_add_rms_norm_fp8_quant(
+                dl, rl, nw, 1e-6, transposed_scale=True, interpret=True
+            ),
+            mesh=mesh,
+            in_specs=(P(None, None), P(None, None), P()),
+            out_specs=(P(None, None), P(None, None), P(None, None)),
+            check_vma=False,
+        )(delta_ref, res_bf16, norm_w)
+
+        np.testing.assert_array_equal(
+            np.asarray(res_got.addressable_shards[0].data),
+            np.asarray(res_got.addressable_shards[1].data),
+        )
+        np.testing.assert_array_equal(
+            np.asarray(xq_got.addressable_shards[0].data),
+            np.asarray(xq_got.addressable_shards[1].data),
+        )
+
+        k_half = k_global // 2
+        d0 = fp8_matmul_prequantized(
+            xq[:, :k_half], xs[0].reshape(batch, 1), w.qvalue[:, :k_half], w.scale
+        )
+        d1 = fp8_matmul_prequantized(
+            xq[:, k_half:], xs[1].reshape(batch, 1), w.qvalue[:, k_half:], w.scale
+        )
+        exact_next_res = (
+            d0.astype(jnp.float32)
+            + d1.astype(jnp.float32)
+            + res_bf16.astype(jnp.float32)
+        ).astype(jnp.bfloat16)
+        np.testing.assert_allclose(
+            np.asarray(res_got, np.float32),
+            np.asarray(exact_next_res, np.float32),
+            rtol=1e-2,
+            atol=2e-3,
+        )
+        np.testing.assert_array_equal(np.asarray(res_got), np.asarray(res_ref))
+        np.testing.assert_array_equal(np.asarray(xs_got), np.asarray(xs_ref))
+        np.testing.assert_array_equal(np.asarray(xq_got), np.asarray(xq_ref))
+
+        if batch == 8 and (n_dim, k_global) == (256, 256):
+            fb_q, fb_s, fb_r = sharded_fp8_row_matmul_async_ar(
+                xq,
+                wq,
+                ws,
+                mesh=mesh,
+                x_scale=xs,
+                sync_tp_scale=False,
+                residual=res_bf16,
+                norm_weight=norm_w,
+                eps=1e-6,
+                quantize_output_dtype=jnp.float8_e4m3fn,
+                transposed_scale=True,
+                backend="xla",
+            )
+            np.testing.assert_allclose(
+                np.asarray(fb_r, np.float32),
+                np.asarray(res_got, np.float32),
+                rtol=1e-2,
+                atol=1e-2,
+            )
+            assert fb_q.shape == (batch, n_dim)
+            assert fb_s.shape == (1, batch)
+
+            big_tiles = Fp8MatmulTileSizes(128, 128, 128, 2)
+            with mock.patch(
+                "resin.backend.tpu.kernels.collective_fp8_matmul.pl.pallas_call",
+                wraps=pl.pallas_call,
+            ) as big_tile_spy:
+                bt_q, bt_s, bt_r = sharded_fp8_row_matmul_async_ar(
+                    xq,
+                    wq,
+                    ws,
+                    mesh=mesh,
+                    x_scale=xs,
+                    sync_tp_scale=False,
+                    residual=res_bf16,
+                    norm_weight=norm_w,
+                    eps=1e-6,
+                    quantize_output_dtype=jnp.float8_e4m3fn,
+                    transposed_scale=True,
+                    tile_sizes=big_tiles,
+                    backend="pallas",
+                    interpret=True,
+                )
+            big_names = [
+                str(call.kwargs.get("name", "")) for call in big_tile_spy.call_args_list
+            ]
+            assert len(big_names) == 2
+            assert not big_names[0].endswith("_add_norm_q")
+            assert big_names[1].startswith("fused_add_rms_norm_fp8_quant_")
+            np.testing.assert_array_equal(np.asarray(bt_r), np.asarray(res_ref))
+            np.testing.assert_array_equal(np.asarray(bt_s), np.asarray(xs_ref))
+            np.testing.assert_array_equal(np.asarray(bt_q), np.asarray(xq_ref))
+
+            with pytest.raises(ValueError, match="<= 96"):
+                jax.shard_map(
+                    lambda xql, xsl, wql, wsl, rl, nwl: pallas_fp8_row_matmul_async_ar(
+                        xql,
+                        xsl,
+                        wql,
+                        wsl,
+                        residual=rl,
+                        norm_weight=nwl,
+                        quantize_output_dtype=jnp.float8_e4m3fn,
+                        tile_sizes=big_tiles,
+                        interpret=True,
+                    ),
+                    mesh=mesh,
+                    in_specs=(
+                        P(None, "tp"),
+                        P("tp", None),
+                        P(None, "tp"),
+                        P(),
+                        P(None, None),
+                        P(),
+                    ),
+                    out_specs=(P(None, None), P(None, None), P(None, None)),
+                    check_vma=False,
+                )(xq, xs, wq, ws, res_bf16, norm_w)
+
+    def test_async_row_all_reduce_vmem_limit_tile_validation_and_fallbacks(
+        self,
+    ) -> None:
+        from unittest import mock
+
+        from resin.backend.tpu.kernels import (
+            MatmulBackend,
+            estimate_async_ar_vmem_bytes,
+            get_async_ar_tile_sizes,
+            pallas_fp8_row_matmul_async_ar,
+            quantize_fp8_act,
+            sharded_fp8_row_matmul_async_ar,
+        )
+        from resin.backend.tpu.kernels.collective_fp8_matmul import (
+            _fp8_row_matmul_async_ar_kernel,
+        )
+
+        devices = jax.devices()
+        if len(devices) < 2:
+            pytest.skip("requires at least 2 devices for tp=2 async all-reduce")
+
+        mesh_tp2 = make_mesh(2, devices[:2])
+        mesh_tp1 = make_mesh(1, devices[:1])
+        rng = np.random.default_rng(2027)
+
+        # 1. Dynamic vmem_limit_bytes sizing (estimate + 4 MiB slack, [8 MiB, 48 MiB] clamp).
+        captured_limits: list[int | None] = []
+
+        def _spy_pallas_call(
+            *args: object,
+            out_shape: jax.ShapeDtypeStruct,
+            compiler_params: object = None,
+            **kwargs: object,
+        ):
+            captured_limits.append(getattr(compiler_params, "vmem_limit_bytes", None))
+            return lambda *k_args: jnp.zeros(out_shape.shape, dtype=out_shape.dtype)
+
+        with (
+            mock.patch(
+                "resin.backend.tpu.kernels.collective_fp8_matmul.get_tpu_version",
+                return_value=7,
+            ),
+            mock.patch(
+                "resin.backend.tpu.kernels.collective_fp8_matmul.pl.pallas_call",
+                side_effect=_spy_pallas_call,
+            ),
+            mock.patch(
+                "resin.backend.tpu.kernels.collective_fp8_matmul.pltpu.with_memory_space_constraint",
+                side_effect=lambda arr, _ms: arr,
+            ),
+        ):
+            for bs, n_dim, k_local, tiles_override, exact_clamp in (
+                (8, 256, 128, None, 8 * 1024 * 1024),  # tiny -> 8 MiB floor
+                (160, 5120, 4096, None, None),  # o_proj B=160 (~19.07 MiB)
+                (320, 5120, 4096, None, None),  # o_proj B=320 (~24.64 MiB)
+                (160, 5120, 12800, None, None),  # down_proj B=160 (~29.56 MiB)
+                (320, 5120, 12800, None, None),  # down_proj B=320 (~36.04 MiB)
+                (
+                    320,
+                    4096,
+                    9216,
+                    Fp8MatmulTileSizes(320, 1024, 9216, 4),
+                    48 * 1024 * 1024,
+                ),  # 46.33 MiB + 4 MiB -> clamped to 48 MiB
+            ):
+                captured_limits.clear()
+                eff = (
+                    get_async_ar_tile_sizes(bs, n_dim, k_local)
+                    if tiles_override is None
+                    else tiles_override
+                )
+                n_out = n_dim // eff.out_block_size
+                est = estimate_async_ar_vmem_bytes(
+                    eff.batch_block_size,
+                    eff.out_block_size,
+                    eff.in_block_size,
+                    n_out,
+                    min(eff.w_buffer_count, n_out),
+                )
+                expected_limit = min(
+                    max(est + 4 * 1024 * 1024, 8 * 1024 * 1024), 48 * 1024 * 1024
+                )
+
+                @jax.jit
+                def _trace_vmem() -> jax.Array:
+                    xq = jnp.zeros((bs, 2 * k_local), jnp.float8_e4m3fn)
+                    xs = jnp.ones((2, bs), jnp.float32)
+                    wq = jnp.zeros((n_dim, 2 * k_local), jnp.float8_e4m3fn)
+                    ws = jnp.ones((n_dim,), jnp.float32)
+                    return jax.shard_map(
+                        lambda xql, xsl, wql, wsl: pallas_fp8_row_matmul_async_ar(
+                            xql, xsl, wql, wsl, tile_sizes=tiles_override
+                        ),
+                        mesh=mesh_tp2,
+                        in_specs=(P(None, "tp"), P("tp", None), P(None, "tp"), P()),
+                        out_specs=P(None, None),
+                        check_vma=False,
+                    )(xq, xs, wq, ws)
+
+                _ = _trace_vmem.lower()
+                assert captured_limits == [expected_limit]
+                if exact_clamp is not None:
+                    assert captured_limits == [exact_clamp]
+                if tiles_override is None and n_dim == 5120:
+                    assert expected_limit < 40 * 1024 * 1024
+
+        # 2. Explicit tile_sizes VMEM > 48 MiB and geometry validation.
+        strict_backends: tuple[MatmulBackend, ...] = ("auto", "pallas")
+        for bad_tiles in (
+            Fp8MatmulTileSizes(320, 2048, 12800, 2),  # > 48 MiB VMEM
+            Fp8MatmulTileSizes(8, 100, 128, 2),  # unaligned out_block
+            Fp8MatmulTileSizes(0, 128, 128, 2),  # non-positive batch_block
+            Fp8MatmulTileSizes(8, 128, 128, 1),  # w_buffer_count < 2
+            Fp8MatmulTileSizes(8, 256, 128, 2),  # n_out == 1 for N=256
+            Fp8MatmulTileSizes(8, 128, 128, 2),  # multi-K tile for local_k=256
+        ):
+            n_bad = 4096 if bad_tiles.out_block_size == 2048 else 256
+            k_local_bad = (
+                12800
+                if bad_tiles.in_block_size == 12800
+                else (256 if bad_tiles == Fp8MatmulTileSizes(8, 128, 128, 2) else 128)
+            )
+            bs_bad = max(8, bad_tiles.batch_block_size)
+            xq_b = jnp.zeros((bs_bad, 2 * k_local_bad), jnp.float8_e4m3fn)
+            xs_b = jnp.ones((2, bs_bad), jnp.float32)
+            wq_b = jnp.zeros((n_bad, 2 * k_local_bad), jnp.float8_e4m3fn)
+            ws_b = jnp.ones((n_bad,), jnp.float32)
+            for be in strict_backends:
+                with pytest.raises(ValueError):
+                    jax.jit(
+                        lambda: sharded_fp8_row_matmul_async_ar(
+                            xq_b,
+                            wq_b,
+                            ws_b,
+                            mesh=mesh_tp2,
+                            x_scale=xs_b,
+                            sync_tp_scale=False,
+                            tile_sizes=bad_tiles,
+                            backend=be,
+                            interpret=True,
+                        )
+                    ).lower()
+
+        # 3. Consistent tp != 2 and unsupported-platform fallbacks (with and without tile_sizes).
+        x_tp = jnp.asarray(rng.standard_normal((8, 256)) * 0.3, jnp.bfloat16)
+        w_tp = quantize_fp8_weight(
+            jnp.asarray(rng.standard_normal((256, 256)) * 0.03, jnp.bfloat16)
+        )
+        ref_tp = xla_fp8_matmul(x_tp, w_tp.qvalue, w_tp.scale)
+
+        for tiles_arg in (None, Fp8MatmulTileSizes(8, 128, 128, 2)):
+            # tp=1 + backend="auto" falls back cleanly whether or not tile_sizes is passed.
+            y_tp1_auto = sharded_fp8_row_matmul_async_ar(
+                jax.device_put(x_tp, NamedSharding(mesh_tp1, P(None, "tp"))),
+                jax.device_put(w_tp.qvalue, NamedSharding(mesh_tp1, P(None, "tp"))),
+                jax.device_put(w_tp.scale, NamedSharding(mesh_tp1, P())),
+                mesh=mesh_tp1,
+                tile_sizes=tiles_arg,
+                backend="auto",
+                interpret=True,
+            )
+            np.testing.assert_allclose(
+                np.asarray(y_tp1_auto, np.float32),
+                np.asarray(ref_tp, np.float32),
+                rtol=1e-2,
+                atol=2e-2,
+            )
+
+            # tp=1 + backend="pallas" raises ValueError whether or not tile_sizes is passed.
+            with pytest.raises(ValueError, match="tp == 2"):
+                sharded_fp8_row_matmul_async_ar(
+                    jax.device_put(x_tp, NamedSharding(mesh_tp1, P(None, "tp"))),
+                    jax.device_put(w_tp.qvalue, NamedSharding(mesh_tp1, P(None, "tp"))),
+                    jax.device_put(w_tp.scale, NamedSharding(mesh_tp1, P())),
+                    mesh=mesh_tp1,
+                    tile_sizes=tiles_arg,
+                    backend="pallas",
+                    interpret=True,
+                )
+
+            # Unsupported platform (tpu_version=0, interpret=False) on tp=2:
+            # backend="auto" falls back cleanly; backend="pallas" raises ValueError.
+            with mock.patch(
+                "resin.backend.tpu.kernels.collective_fp8_matmul.get_tpu_version",
+                return_value=0,
+            ):
+                y_cpu_auto = sharded_fp8_row_matmul_async_ar(
+                    jax.device_put(x_tp, NamedSharding(mesh_tp2, P(None, "tp"))),
+                    jax.device_put(w_tp.qvalue, NamedSharding(mesh_tp2, P(None, "tp"))),
+                    jax.device_put(w_tp.scale, NamedSharding(mesh_tp2, P())),
+                    mesh=mesh_tp2,
+                    tile_sizes=tiles_arg,
+                    backend="auto",
+                    interpret=False,
+                )
+                np.testing.assert_allclose(
+                    np.asarray(y_cpu_auto, np.float32),
+                    np.asarray(ref_tp, np.float32),
+                    rtol=1e-2,
+                    atol=2e-2,
+                )
+                with pytest.raises(ValueError, match="TPU7x"):
+                    sharded_fp8_row_matmul_async_ar(
+                        jax.device_put(x_tp, NamedSharding(mesh_tp2, P(None, "tp"))),
+                        jax.device_put(
+                            w_tp.qvalue, NamedSharding(mesh_tp2, P(None, "tp"))
+                        ),
+                        jax.device_put(w_tp.scale, NamedSharding(mesh_tp2, P())),
+                        mesh=mesh_tp2,
+                        tile_sizes=tiles_arg,
+                        backend="pallas",
+                        interpret=False,
+                    )
+
+        # n_out == 1 (orig_n = 128, tile_sizes=None): "auto" falls back, "pallas" raises.
+        w_n1 = quantize_fp8_weight(
+            jnp.asarray(rng.standard_normal((128, 256)) * 0.03, jnp.bfloat16)
+        )
+        y_n1_auto = sharded_fp8_row_matmul_async_ar(
+            jax.device_put(x_tp, NamedSharding(mesh_tp2, P(None, "tp"))),
+            jax.device_put(w_n1.qvalue, NamedSharding(mesh_tp2, P(None, "tp"))),
+            jax.device_put(w_n1.scale, NamedSharding(mesh_tp2, P())),
+            mesh=mesh_tp2,
+            backend="auto",
+            interpret=True,
+        )
+        np.testing.assert_allclose(
+            np.asarray(y_n1_auto, np.float32),
+            np.asarray(xla_fp8_matmul(x_tp, w_n1.qvalue, w_n1.scale), np.float32),
+            rtol=1e-2,
+            atol=2e-2,
+        )
+        with pytest.raises(ValueError, match="at least 2 output tiles"):
+            sharded_fp8_row_matmul_async_ar(
+                jax.device_put(x_tp, NamedSharding(mesh_tp2, P(None, "tp"))),
+                jax.device_put(w_n1.qvalue, NamedSharding(mesh_tp2, P(None, "tp"))),
+                jax.device_put(w_n1.scale, NamedSharding(mesh_tp2, P())),
+                mesh=mesh_tp2,
+                backend="pallas",
+                interpret=True,
+            )
+
+        # 4. Direct pallas_fp8_row_matmul_async_ar and kernel body assert axis_size == 2.
+        xq_1, xs_1 = quantize_fp8_act(x_tp[:, :128])
+        with pytest.raises(ValueError, match="mapped axis"):
+            pallas_fp8_row_matmul_async_ar(
+                xq_1, xs_1, w_tp.qvalue[:, :128], w_tp.scale, interpret=True
+            )
+        with pytest.raises(ValueError, match="axis_size"):
+            jax.shard_map(
+                lambda xql, xsl, wql, wsl: pallas_fp8_row_matmul_async_ar(
+                    xql, xsl, wql, wsl, interpret=True
+                ),
+                mesh=mesh_tp1,
+                in_specs=(P(None, "tp"), P(None, None), P(None, "tp"), P()),
+                out_specs=P(None, None),
+                check_vma=False,
+            )(
+                jax.device_put(xq_1, NamedSharding(mesh_tp1, P(None, "tp"))),
+                jax.device_put(xs_1, NamedSharding(mesh_tp1, P(None, None))),
+                jax.device_put(
+                    w_tp.qvalue[:, :128], NamedSharding(mesh_tp1, P(None, "tp"))
+                ),
+                jax.device_put(w_tp.scale, NamedSharding(mesh_tp1, P())),
+            )
+
+        def _bad_kernel(dummy: jax.Array) -> jax.Array:
+            _fp8_row_matmul_async_ar_kernel(
+                *(None,) * 13,
+                out_block=128,
+                n_out=2,
+                n_w_slots=2,
+                tp_axis="tp",
+                eff_reduce=jnp.dtype(jnp.bfloat16),
+                target_out_dtype=jnp.dtype(jnp.bfloat16),
+            )
+            return dummy
+
+        with pytest.raises(ValueError, match="axis_size"):
+            jax.shard_map(
+                _bad_kernel,
+                mesh=mesh_tp1,
+                in_specs=P(None),
+                out_specs=P(None),
+                check_vma=False,
+            )(
+                jax.device_put(
+                    jnp.zeros((1,), jnp.float32), NamedSharding(mesh_tp1, P(None))
+                )
+            )
+
+    def test_async_rs_partials_pair_and_fused_add2_norm_bitwise_and_race_free(
+        self,
+    ) -> None:
+        from jax._src import tpu_info
+        from jax._src.pallas.mosaic.interpret import interpret_pallas_call
+        from jax.experimental.pallas import tpu as pltpu
+
+        from resin.backend.tpu.kernels import (
+            fused_add_rms_norm_fp8_quant,
+            local_fp8_row_matmul_async_rs,
+            sharded_fp8_matmul_reduce_scatter,
+        )
+
+        devices = jax.devices("cpu")
+        if len(devices) < 2:
+            pytest.skip("requires at least 2 CPU devices")
+
+        mesh = make_mesh(2, devices)
+        row_sharding = NamedSharding(mesh, P(None, "tp"))
+        sp_sharding = NamedSharding(mesh, P("tp", None))
+        rep_sharding = NamedSharding(mesh, P())
+        v7x_info = tpu_info.get_tpu_info_for_chip(tpu_info.ChipVersion("7x"), 1)
+        tiles = Fp8MatmulTileSizes(8, 128, 128, 2)
+        rng = np.random.default_rng(20261121)
+
+        old_cpu = tpu_info.registry.get("cpu")
+        tpu_info.registry["cpu"] = lambda: v7x_info
+        try:
+            for dma_mode in ("on_wait", "eager"):
+                ip = pltpu.InterpretParams(
+                    detect_races=True, dma_execution_mode=dma_mode
+                )
+                for quantize_act in (False, True):
+                    t_total, k_full, n_out = 32, 512, 256
+                    res = jax.device_put(
+                        jnp.asarray(
+                            rng.standard_normal((t_total, n_out)), jnp.bfloat16
+                        ),
+                        sp_sharding,
+                    )
+                    norm_w = jax.device_put(
+                        jnp.asarray(rng.uniform(0.5, 1.5, size=(n_out,)), jnp.bfloat16),
+                        rep_sharding,
+                    )
+                    w = quantize_fp8_weight(
+                        jnp.asarray(
+                            rng.standard_normal((n_out, k_full)) * 0.05, jnp.bfloat16
+                        )
+                    )
+                    wq = jax.device_put(w.qvalue, row_sharding)
+                    ws = jax.device_put(w.scale, rep_sharding)
+
+                    if quantize_act:
+                        x_in = jax.device_put(
+                            jnp.asarray(
+                                rng.standard_normal((t_total, k_full)) * 0.3,
+                                jnp.bfloat16,
+                            ),
+                            row_sharding,
+                        )
+                        absmax_local = jnp.max(
+                            jnp.abs(
+                                x_in.reshape(t_total, 2, k_full // 2).astype(
+                                    jnp.float32
+                                )
+                            ),
+                            axis=-1,
+                        ).T
+                        x_aux = jax.device_put(absmax_local, sp_sharding)
+                        ref_rs = sharded_fp8_matmul_reduce_scatter(
+                            x_in,
+                            wq,
+                            ws,
+                            mesh=mesh,
+                            x_abs_max=x_aux,
+                            sync_tp_scale=False,
+                            out_dtype=jnp.bfloat16,
+                            backend="pallas",
+                            interpret=True,
+                        )
+                    else:
+                        x_in = jax.device_put(
+                            jnp.asarray(
+                                rng.standard_normal((t_total, k_full)),
+                                jnp.float8_e4m3fn,
+                            ),
+                            row_sharding,
+                        )
+                        x_aux = jax.device_put(
+                            jnp.asarray(
+                                rng.uniform(0.01, 0.05, size=(2, t_total)), jnp.float32
+                            ),
+                            sp_sharding,
+                        )
+                        ref_rs = sharded_fp8_matmul_reduce_scatter(
+                            x_in,
+                            wq,
+                            ws,
+                            mesh=mesh,
+                            x_scale=x_aux,
+                            sync_tp_scale=False,
+                            out_dtype=jnp.bfloat16,
+                            backend="pallas",
+                            interpret=True,
+                        )
+
+                    ref_q, ref_s, ref_next_res = jax.shard_map(
+                        lambda d, r, nw: fused_add_rms_norm_fp8_quant(
+                            d, r, nw, 1e-6, interpret=True
+                        ),
+                        mesh=mesh,
+                        in_specs=(P("tp", None), P("tp", None), P()),
+                        out_specs=(P("tp", None), P("tp", None), P("tp", None)),
+                        check_vma=False,
+                    )(ref_rs, res, norm_w)
+
+                    def _rs_only_local(xl, aux_l, wl, ws_rep, _qa=quantize_act, _ip=ip):
+                        kw = (
+                            {"x_abs_max_local": aux_l}
+                            if _qa
+                            else {"x_scale_local": aux_l}
+                        )
+                        return local_fp8_row_matmul_async_rs(
+                            xl,
+                            wl,
+                            ws_rep,
+                            tp_axis="tp",
+                            out_dtype=jnp.bfloat16,
+                            tile_sizes=tiles,
+                            return_partials_pair=True,
+                            interpret=_ip,
+                            **kw,
+                        )
+
+                    y_pair, y_peer = jax.block_until_ready(
+                        jax.jit(
+                            jax.shard_map(
+                                _rs_only_local,
+                                mesh=mesh,
+                                in_specs=(
+                                    P(None, "tp"),
+                                    P("tp", None),
+                                    P(None, "tp"),
+                                    P(),
+                                ),
+                                out_specs=(P("tp", None, None), P("tp", None)),
+                                check_vma=False,
+                            )
+                        )(x_in, x_aux, wq, ws)
+                    )
+                    assert interpret_pallas_call.races is not None
+                    assert bool(interpret_pallas_call.races.reads)
+                    assert not interpret_pallas_call.races.races_found
+
+                    cand_q, cand_s, cand_next_res = jax.block_until_ready(
+                        jax.jit(
+                            jax.shard_map(
+                                lambda yp, ypr, rl, nw, _ip=ip: (
+                                    fused_add_rms_norm_fp8_quant(
+                                        yp,
+                                        rl,
+                                        nw,
+                                        1e-6,
+                                        extra_x=ypr,
+                                        x_pair_index=1,
+                                        interpret=_ip,
+                                    )
+                                ),
+                                mesh=mesh,
+                                in_specs=(
+                                    P("tp", None, None),
+                                    P("tp", None),
+                                    P("tp", None),
+                                    P(),
+                                ),
+                                out_specs=(
+                                    P("tp", None),
+                                    P("tp", None),
+                                    P("tp", None),
+                                ),
+                                check_vma=False,
+                            )
+                        )(y_pair, y_peer, res, norm_w)
+                    )
+                    assert interpret_pallas_call.races is not None
+                    assert bool(interpret_pallas_call.races.reads)
+                    assert not interpret_pallas_call.races.races_found
+                    np.testing.assert_array_equal(np.asarray(cand_q), np.asarray(ref_q))
+                    np.testing.assert_array_equal(np.asarray(cand_s), np.asarray(ref_s))
+                    np.testing.assert_array_equal(
+                        np.asarray(cand_next_res), np.asarray(ref_next_res)
+                    )
+        finally:
+            if old_cpu is None:
+                tpu_info.registry.pop("cpu", None)
+            else:
+                tpu_info.registry["cpu"] = old_cpu
 
 
 @pytest.mark.skipif(
@@ -3748,13 +4788,14 @@ class TestTpuHardwareMosaic:
                         warm = counter.count
                     else:
                         assert counter.count == warm
-                    mosaic_outs.append((active, np.asarray(out_d[:active], np.float32)))
+                    mosaic_outs.append((active, out_d))
             finally:
                 counter.close()
 
-            for (active, out_arr), (_, q_d, k_d, v_d, meta) in zip(
+            for (active, out_d), (_, q_d, k_d, v_d, meta) in zip(
                 mosaic_outs, step_inputs, strict=True
             ):
+                out_arr = np.asarray(out_d[:active], np.float32)
                 ref_d, ref_cache = ref_decode(q_d, k_d, v_d, ref_cache, meta)
                 assert not np.any(np.isnan(out_arr))
                 np.testing.assert_allclose(
@@ -3763,6 +4804,199 @@ class TestTpuHardwareMosaic:
                     rtol=rtol,
                     atol=atol,
                 )
+
+    def test_qwen3_tp2_mosaic_batched_decode_runtime_tile_switch_and_zero_recompile(
+        self,
+    ) -> None:
+        mesh = make_mesh(min(len(jax.devices()), 2))
+        tp = int(mesh.shape["tp"])
+        spec = KvCacheSpec(
+            layers=1,
+            kv_heads=8,
+            head_dim=128,
+            page_tokens=256,
+            dtype=jnp.float8_e4m3fn,
+        )
+        cache_sharding = NamedSharding(mesh, KV_PARTITION)
+        head_sharding = NamedSharding(mesh, P(None, "tp", None))
+        rep_sharding = NamedSharding(mesh, P())
+        k_scale, v_scale = 0.5, 0.25
+
+        seq_bucket = 32
+        pages_per_seq = 22
+        total_pages = seq_bucket * pages_per_seq + 8
+        rng = np.random.default_rng(2028)
+
+        @functools.partial(
+            jax.jit,
+            donate_argnums=(3, 4),
+            out_shardings=(head_sharding, cache_sharding, cache_sharding),
+        )
+        def two_layer_switched_decode(q, k, v, kv_cache0, kv_cache1, meta):
+            h0, nc0 = paged_attention(
+                q,
+                k,
+                v,
+                kv_cache0,
+                meta,
+                mesh=mesh,
+                sm_scale=128**-0.5,
+                k_scale=k_scale,
+                v_scale=v_scale,
+            )
+            h1, nc1 = paged_attention(
+                h0,
+                k,
+                v,
+                kv_cache1,
+                meta,
+                mesh=mesh,
+                sm_scale=128**-0.5,
+                k_scale=k_scale,
+                v_scale=v_scale,
+            )
+            return h1, nc0, nc1
+
+        def ref_two_layer_decode(q, k, v, kv_cache0, kv_cache1, meta):
+            h0, nc0 = paged_attention(
+                q,
+                k,
+                v,
+                kv_cache0,
+                meta,
+                mesh=mesh,
+                sm_scale=128**-0.5,
+                k_scale=k_scale,
+                v_scale=v_scale,
+                impl=reference.ragged_paged_attention,
+            )
+            h1, nc1 = paged_attention(
+                h0,
+                k,
+                v,
+                kv_cache1,
+                meta,
+                mesh=mesh,
+                sm_scale=128**-0.5,
+                k_scale=k_scale,
+                v_scale=v_scale,
+                impl=reference.ragged_paged_attention,
+            )
+            return h1, nc0, nc1
+
+        global_cache_shape = (total_pages, *spec.page_shape(tp))
+        init_np = rng.standard_normal(global_cache_shape).astype(np.float32) * 0.25
+        init_cache = quantize_kv(jnp.asarray(init_np, jnp.float32), jnp.float8_e4m3fn)
+        init_cache_np = np.array(init_cache, copy=True)
+        init_cache_np[0] = 0
+        init_cache_np[-1] = np.asarray(
+            jnp.full(global_cache_shape[1:], jnp.nan, dtype=jnp.float8_e4m3fn)
+        )
+
+        pages = np.full((seq_bucket, pages_per_seq), total_pages - 1, dtype=np.int32)
+        for s in range(seq_bucket):
+            # Leave trailing unowned page slots (20..21) pointing to the NaN page.
+            pages[s, :20] = np.arange(
+                1 + s * pages_per_seq, 1 + s * pages_per_seq + 20, dtype=np.int32
+            )
+        flat_pages = jax.device_put(pages.reshape(-1), rep_sharding)
+
+        c0 = jax.device_put(jnp.asarray(init_cache_np), cache_sharding)
+        c1 = jax.device_put(jnp.asarray(init_cache_np), cache_sharding)
+        ref_c0 = jax.device_put(jnp.asarray(init_cache_np), cache_sharding)
+        ref_c1 = jax.device_put(jnp.asarray(init_cache_np), cache_sharding)
+
+        # 6 regimes on one executable: noop -> long(1200) -> short(1500) -> long(2300) -> short(2800) -> long(5000).
+        step_profiles = (
+            (0, 0),
+            (32, 1200),
+            (32, 1500),
+            (32, 2300),
+            (32, 2800),
+            (32, 5000),
+        )
+        step_inputs = []
+        for active, kv_val in step_profiles:
+            q_d = jax.device_put(
+                jnp.asarray(
+                    rng.standard_normal((seq_bucket, 64, 128)) * 0.2, jnp.bfloat16
+                ),
+                head_sharding,
+            )
+            k_d = jax.device_put(
+                jnp.asarray(
+                    rng.standard_normal((seq_bucket, 8, 128)) * 0.2, jnp.bfloat16
+                ),
+                head_sharding,
+            )
+            v_d = jax.device_put(
+                jnp.asarray(
+                    rng.standard_normal((seq_bucket, 8, 128)) * 0.2, jnp.bfloat16
+                ),
+                head_sharding,
+            )
+            kv_arr = np.array(
+                [kv_val if i < active else 0 for i in range(seq_bucket)], dtype=np.int32
+            )
+            cu_arr = np.array(
+                [min(i, active) for i in range(seq_bucket + 1)], dtype=np.int32
+            )
+            meta = AttentionMetadata(
+                jax.device_put(kv_arr, rep_sharding),
+                (flat_pages,),
+                jax.device_put(cu_arr, rep_sharding),
+                jax.device_put(
+                    np.array([active, active, active], dtype=np.int32), rep_sharding
+                ),
+            )
+            step_inputs.append((active, q_d, k_d, v_d, meta))
+
+        from resin.backend.tpu.kernels._rpa_v3_pallas import get_tpu_version
+
+        if get_tpu_version() >= 7:
+            q0, k0, v0, m0 = step_inputs[1][1:]
+            compiled = two_layer_switched_decode.lower(q0, k0, v0, c0, c1, m0).compile()
+            hlo_txt = compiled.as_text()
+            assert "RPAd-snh-p256-b8-q1-k1280" in hlo_txt
+            assert "RPAd-snh-p256-b16-q1-k512" in hlo_txt
+            sched_custom_calls = sum(
+                1
+                for ln in hlo_txt.splitlines()
+                if "custom-call(" in ln and "rpa_metadata_schedule" in ln
+            )
+            assert sched_custom_calls == 1
+
+        mosaic_outs = []
+        counter = CompilationCounter()
+        try:
+            warm = None
+            for active, q_d, k_d, v_d, meta in step_inputs:
+                out_d, c0, c1 = two_layer_switched_decode(q_d, k_d, v_d, c0, c1, meta)
+                out_d.block_until_ready()
+                if warm is None:
+                    warm = counter.count
+                else:
+                    assert counter.count == warm
+                mosaic_outs.append((active, np.asarray(out_d, np.float32)))
+        finally:
+            counter.close()
+
+        for (active, out_arr), (_, q_d, k_d, v_d, meta) in zip(
+            mosaic_outs, step_inputs, strict=True
+        ):
+            ref_out, ref_c0, ref_c1 = ref_two_layer_decode(
+                q_d, k_d, v_d, ref_c0, ref_c1, meta
+            )
+            if active > 0:
+                assert not np.any(np.isnan(out_arr[:active]))
+                np.testing.assert_allclose(
+                    out_arr[:active],
+                    np.asarray(ref_out[:active], np.float32),
+                    rtol=3e-2,
+                    atol=5e-2,
+                )
+            else:
+                np.testing.assert_array_equal(out_arr, np.asarray(q_d, np.float32))
 
     def test_qwen3_tp2_mosaic_fp8_w8a8_matmul_parity(self) -> None:
         mesh = make_mesh(min(len(jax.devices()), 2))
@@ -4981,10 +6215,202 @@ class TestTpuHardwareMosaic:
                 atol=2e-2,
             )
 
-    @pytest.mark.parametrize("kv_dtype", [jnp.float8_e4m3fn, jnp.bfloat16])
-    def test_qwen3_tp2_mosaic_batched_decode_parity_and_zero_recompile(
-        self, kv_dtype: jnp.dtype
+    def test_qwen3_tp2_mosaic_async_ar_fused_norm_quant_bit_exact_buckets(
+        self,
     ) -> None:
+        from resin.backend.tpu.kernels import (
+            fused_add_rms_norm_fp8_quant,
+            quantize_fp8_act,
+            sharded_fp8_gate_up_swiglu,
+            sharded_fp8_row_matmul_async_ar,
+        )
+
+        if len(jax.devices()) < 2:
+            pytest.skip("requires 2 TPU cores for tp=2 async all-reduce")
+
+        hidden_size = 5120
+        q_width = 8192
+        ffn_width = 25600
+        rms_eps = 1e-6
+
+        mesh = make_mesh(2)
+        rep = NamedSharding(mesh, P())
+        rep_2d = NamedSharding(mesh, P(None, None))
+        row_sh = NamedSharding(mesh, P(None, "tp"))
+        col_sh = NamedSharding(mesh, P("tp", None))
+        sc_col_sh = NamedSharding(mesh, P("tp"))
+        sc_die_sh = NamedSharding(mesh, P("tp", None))
+        rng = np.random.default_rng(8803)
+
+        w_o = quantize_fp8_weight(
+            jnp.asarray(
+                rng.standard_normal((hidden_size, q_width)) * 0.02, jnp.bfloat16
+            )
+        )
+        w_gu = quantize_fp8_weight(
+            jnp.asarray(
+                rng.standard_normal((2 * ffn_width, hidden_size)) * 0.02, jnp.bfloat16
+            )
+        )
+        w_d = quantize_fp8_weight(
+            jnp.asarray(
+                rng.standard_normal((hidden_size, ffn_width)) * 0.02, jnp.bfloat16
+            )
+        )
+        wo_q = jax.device_put(w_o.qvalue, row_sh)
+        wo_s = jax.device_put(w_o.scale, rep)
+        wgu_q = jax.device_put(w_gu.qvalue, col_sh)
+        wgu_s = jax.device_put(w_gu.scale, sc_col_sh)
+        wd_q = jax.device_put(w_d.qvalue, row_sh)
+        wd_s = jax.device_put(w_d.scale, rep)
+        nw1 = jax.device_put(
+            jnp.asarray(rng.uniform(0.5, 1.5, (hidden_size,)), jnp.bfloat16), rep
+        )
+        nw2 = jax.device_put(
+            jnp.asarray(rng.uniform(0.5, 1.5, (hidden_size,)), jnp.bfloat16), rep
+        )
+
+        def _add_norm_quant(
+            dl: jax.Array, rl: jax.Array, w: jax.Array
+        ) -> tuple[jax.Array, jax.Array, jax.Array]:
+            return jax.shard_map(
+                lambda d, r, nw: fused_add_rms_norm_fp8_quant(
+                    d,
+                    r,
+                    nw,
+                    rms_eps,
+                    dtype=jnp.float8_e4m3fn,
+                    transposed_scale=True,
+                ),
+                mesh=mesh,
+                in_specs=(P(None, None), P(None, None), P()),
+                out_specs=(P(None, None), P(None, None), P(None, None)),
+                check_vma=False,
+            )(dl, rl, w)
+
+        @jax.jit
+        def _quant_per_die(x_bf16_sh: jax.Array) -> tuple[jax.Array, jax.Array]:
+            def _q(xs: jax.Array) -> tuple[jax.Array, jax.Array]:
+                q, s = quantize_fp8_act(xs, dtype=jnp.float8_e4m3fn)
+                return q, jnp.transpose(s)
+
+            return jax.shard_map(
+                _q,
+                mesh=mesh,
+                in_specs=(P(None, "tp"),),
+                out_specs=(P(None, "tp"), P("tp", None)),
+                check_vma=False,
+            )(x_bf16_sh)
+
+        weights_arg = (wo_q, wo_s, nw1, wgu_q, wgu_s, wd_q, wd_s, nw2)
+
+        @functools.partial(jax.jit, static_argnames=("fuse",))
+        def _step_one(
+            w_tup, res_in: jax.Array, aq: jax.Array, as_t: jax.Array, *, fuse: bool
+        ):
+            o_q, o_s, w1, gu_q, gu_s, d_q, d_s, w2 = w_tup
+            if fuse:
+                mq, ms, x = sharded_fp8_row_matmul_async_ar(
+                    aq,
+                    o_q,
+                    o_s,
+                    mesh=mesh,
+                    tp_axis="tp",
+                    x_scale=as_t,
+                    out_dtype=jnp.bfloat16,
+                    residual=res_in,
+                    norm_weight=w1,
+                    eps=rms_eps,
+                    quantize_output_dtype=jnp.float8_e4m3fn,
+                    transposed_scale=True,
+                    collective_id=0,
+                )
+            else:
+                do = sharded_fp8_row_matmul_async_ar(
+                    aq,
+                    o_q,
+                    o_s,
+                    mesh=mesh,
+                    tp_axis="tp",
+                    x_scale=as_t,
+                    out_dtype=jnp.bfloat16,
+                    collective_id=0,
+                )
+                mq, ms, x = _add_norm_quant(do, res_in, w1)
+            dq, ds = sharded_fp8_gate_up_swiglu(
+                mq,
+                ms,
+                gu_q,
+                gu_s,
+                mesh=mesh,
+                sequence_parallel=False,
+                sync_tp_scale=False,
+                quantize_output=True,
+                fuse_quant_epilogue=True,
+                out_dtype=jnp.bfloat16,
+            )
+            if fuse:
+                hq, hs, x = sharded_fp8_row_matmul_async_ar(
+                    dq,
+                    d_q,
+                    d_s,
+                    mesh=mesh,
+                    tp_axis="tp",
+                    x_scale=ds,
+                    out_dtype=jnp.bfloat16,
+                    residual=x,
+                    norm_weight=w2,
+                    eps=rms_eps,
+                    quantize_output_dtype=jnp.float8_e4m3fn,
+                    transposed_scale=True,
+                    collective_id=1,
+                )
+            else:
+                dd = sharded_fp8_row_matmul_async_ar(
+                    dq,
+                    d_q,
+                    d_s,
+                    mesh=mesh,
+                    tp_axis="tp",
+                    x_scale=ds,
+                    out_dtype=jnp.bfloat16,
+                    collective_id=1,
+                )
+                hq, hs, x = _add_norm_quant(dd, x, w2)
+            return mq, ms, hq, hs, x
+
+        for b in (1, 8, 16, 32, 64, 96, 128):
+            res0 = jax.device_put(
+                jnp.asarray(rng.standard_normal((b, hidden_size)) * 0.5, jnp.bfloat16),
+                rep_2d,
+            )
+            a_bf16 = jax.device_put(
+                jnp.asarray(rng.standard_normal((b, q_width)) * 0.25, jnp.bfloat16),
+                row_sh,
+            )
+            aq, as_t = _quant_per_die(a_bf16)
+            as_t = jax.device_put(as_t, sc_die_sh)
+
+            hlo_txt = _step_one.lower(weights_arg, res0, aq, as_t, fuse=True).as_text()
+            if b <= 96:
+                assert "_add_norm_q" in hlo_txt
+            else:
+                assert "_add_norm_q" not in hlo_txt
+
+            xf, xu = res0, res0
+            got = ref = None
+            for _ in range(4):
+                got = _step_one(weights_arg, xf, aq, as_t, fuse=True)
+                ref = _step_one(weights_arg, xu, aq, as_t, fuse=False)
+                xf = got[-1]
+                xu = ref[-1]
+            got = jax.block_until_ready(got)
+            ref = jax.block_until_ready(ref)
+            for g_arr, r_arr in zip(got, ref, strict=True):
+                np.testing.assert_array_equal(np.asarray(g_arr), np.asarray(r_arr))
+
+    @staticmethod
+    def _make_batched_decode_runners(kv_dtype: jnp.dtype):
         mesh = make_mesh(min(len(jax.devices()), 2))
         tp = int(mesh.shape["tp"])
         spec = KvCacheSpec(
@@ -5002,47 +6428,6 @@ class TestTpuHardwareMosaic:
         is_fp8 = kv_dtype == jnp.float8_e4m3fn
         k_scale = 0.5 if is_fp8 else None
         v_scale = 0.25 if is_fp8 else None
-        rtol = 3e-2 if is_fp8 else 1e-2
-        atol = 5e-2 if is_fp8 else 2e-2
-
-        max_seqs = 160
-        pages_per_seq = 18  # up to 4608 tokens/seq, crossing bkv_sz=1280 and page=256
-        total_pages = max_seqs * 3 + 36
-        global_cache_shape = (total_pages, *spec.page_shape(tp))
-        rng = np.random.default_rng(2027)
-        init_np = rng.standard_normal(global_cache_shape).astype(np.float32) * 0.25
-        init_cache = np.array(
-            quantize_kv(jnp.asarray(init_np, jnp.float32), kv_dtype), copy=True
-        )
-        nan_page = np.asarray(jnp.full(global_cache_shape[1:], jnp.nan, dtype=kv_dtype))
-        init_cache[0] = 0
-        init_cache[-1] = nan_page
-
-        pages = np.full((max_seqs, pages_per_seq), total_pages - 1, dtype=np.int32)
-        next_page = 1
-        cur_kv_lens = np.zeros(max_seqs, dtype=np.int32)
-        # First 2 sequences get long histories crossing bkv_sz=1280 & page=256;
-        # remaining 158 get 1..3 pages with ragged offsets. Poison from
-        # base_kv_len - 1 onward so every decode step overwrites the slot
-        # immediately adjacent to a trailing NaN inside the same page.
-        for s in range(max_seqs):
-            if s == 0:
-                kv_l = 4096
-            elif s == 1:
-                kv_l = 1280
-            else:
-                kv_l = 254 + ((s * 37) % 515)
-            cur_kv_lens[s] = kv_l
-            used_p = (kv_l + 8 + 255) // 256
-            pages[s, :used_p] = np.arange(next_page, next_page + used_p, dtype=np.int32)
-            tail_page = next_page + (kv_l // 256)
-            init_cache[tail_page, kv_l % 256 :] = nan_page[kv_l % 256 :]
-            for p_extra in range(tail_page + 1, next_page + used_p):
-                init_cache[p_extra] = nan_page
-            next_page += used_p
-
-        cache = jax.device_put(jnp.asarray(init_cache), cache_sharding)
-        ref_cache = jax.device_put(jnp.asarray(init_cache), cache_sharding)
 
         @functools.partial(
             jax.jit,
@@ -5090,6 +6475,74 @@ class TestTpuHardwareMosaic:
                 actual_head_dim=128,
                 impl=reference.ragged_paged_attention,
             )
+
+        return (
+            tp,
+            spec,
+            cache_sharding,
+            q_packed_sharding,
+            kv_merged_sharding,
+            rep_sharding,
+            k_scale,
+            v_scale,
+            mosaic_batched_decode,
+            ref_batched_decode,
+        )
+
+    @pytest.mark.parametrize("kv_dtype", [jnp.float8_e4m3fn, jnp.bfloat16])
+    def test_qwen3_tp2_mosaic_batched_decode_parity_and_zero_recompile(
+        self, kv_dtype: jnp.dtype
+    ) -> None:
+        (
+            tp,
+            spec,
+            cache_sharding,
+            q_packed_sharding,
+            kv_merged_sharding,
+            rep_sharding,
+            k_scale,
+            v_scale,
+            mosaic_batched_decode,
+            ref_batched_decode,
+        ) = self._make_batched_decode_runners(kv_dtype)
+        is_fp8 = kv_dtype == jnp.float8_e4m3fn
+        rtol = 3e-2 if is_fp8 else 1e-2
+        atol = 5e-2 if is_fp8 else 2e-2
+
+        max_seqs = 160
+        pages_per_seq = 18  # up to 4608 tokens/seq, crossing bkv_sz=512 and page=256
+        total_pages = max_seqs * 3 + 36
+        global_cache_shape = (total_pages, *spec.page_shape(tp))
+        rng = np.random.default_rng(2027)
+        init_np = rng.standard_normal(global_cache_shape).astype(np.float32) * 0.25
+        init_cache = np.array(
+            quantize_kv(jnp.asarray(init_np, jnp.float32), kv_dtype), copy=True
+        )
+        nan_page = np.asarray(jnp.full(global_cache_shape[1:], jnp.nan, dtype=kv_dtype))
+        init_cache[0] = 0
+        init_cache[-1] = nan_page
+
+        pages = np.full((max_seqs, pages_per_seq), total_pages - 1, dtype=np.int32)
+        next_page = 1
+        cur_kv_lens = np.zeros(max_seqs, dtype=np.int32)
+        for s in range(max_seqs):
+            if s == 0:
+                kv_l = 4096
+            elif s == 1:
+                kv_l = 1280
+            else:
+                kv_l = 254 + ((s * 37) % 515)
+            cur_kv_lens[s] = kv_l
+            used_p = (kv_l + 8 + 255) // 256
+            pages[s, :used_p] = np.arange(next_page, next_page + used_p, dtype=np.int32)
+            tail_page = next_page + (kv_l // 256)
+            init_cache[tail_page, kv_l % 256 :] = nan_page[kv_l % 256 :]
+            for p_extra in range(tail_page + 1, next_page + used_p):
+                init_cache[p_extra] = nan_page
+            next_page += used_p
+
+        cache = jax.device_put(jnp.asarray(init_cache), cache_sharding)
+        ref_cache = jax.device_put(jnp.asarray(init_cache), cache_sharding)
 
         flat_pages = jax.device_put(pages.reshape(-1), rep_sharding)
         step_records = []
@@ -5158,6 +6611,172 @@ class TestTpuHardwareMosaic:
             pg = int(pages[s, pos // 256])
             off = pos % 256
             np.testing.assert_array_equal(cache_host[pg, off], ref_cache_host[pg, off])
+
+    @pytest.mark.parametrize("kv_dtype", [jnp.float8_e4m3fn, jnp.bfloat16])
+    def test_qwen3_tp2_mosaic_batched_decode_short_kv_and_b_lt_16(
+        self, kv_dtype: jnp.dtype, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import importlib
+
+        rpa_mod = importlib.import_module(
+            "resin.backend.tpu.kernels.ragged_paged_attention"
+        )
+        monkeypatch.setattr(rpa_mod, "_BATCHED_DECODE_MIN_SEQS", 1)
+        (
+            tp,
+            spec,
+            cache_sharding,
+            q_packed_sharding,
+            kv_merged_sharding,
+            rep_sharding,
+            k_scale,
+            v_scale,
+            mosaic_batched_decode,
+            ref_batched_decode,
+        ) = self._make_batched_decode_runners(kv_dtype)
+        is_fp8 = kv_dtype == jnp.float8_e4m3fn
+        rtol = 3e-2 if is_fp8 else 1e-2
+        atol = 5e-2 if is_fp8 else 2e-2
+        rng = np.random.default_rng(2028)
+
+        # Run actual_steps of 3, 2, 1, 1, 0 (bsz=8, bkv_sz=512) so triple-buffer
+        # slots 0..2 hold prior VMEM data before bounded zeroing executes.
+        cases: tuple[tuple[int, int, tuple[tuple[int, ...], ...]], ...] = (
+            (
+                8,
+                9,
+                (
+                    (2048, 2048, 2048, 2048, 1383),
+                    (2048, 2048, 1383),
+                    (1383, 1383, 513),
+                    (1,),
+                    (),
+                ),
+            ),
+            (8, 37, ((9216, 1383, 513, 257, 1), (4097,))),
+            (16, 9, ((257, 513, 1383) * 4,)),
+            (64, 37, ((9216, 4097, 1383, 513, 257, 1) * 8,)),
+        )
+        for seq_bucket, pages_per_seq, active_steps in cases:
+            total_pages = max(64, seq_bucket * 10 + 128)
+            global_cache_shape = (total_pages, *spec.page_shape(tp))
+            clean_np = np.array(
+                quantize_kv(
+                    jnp.asarray(
+                        rng.standard_normal(global_cache_shape) * 0.25, jnp.float32
+                    ),
+                    kv_dtype,
+                ),
+                copy=True,
+            )
+            clean_np[0] = 0
+            nan_page = np.asarray(
+                jnp.full(global_cache_shape[1:], jnp.nan, dtype=kv_dtype)
+            )
+
+            step_inputs = []
+            for active_kv in active_steps:
+                b_live = len(active_kv)
+                poisoned = clean_np.copy()
+                poisoned[-1] = nan_page
+                pages = np.full(
+                    (seq_bucket, pages_per_seq), total_pages - 1, dtype=np.int32
+                )
+                kv_lens = np.zeros(seq_bucket, dtype=np.int32)
+                next_page = 1
+                for s, kv_l in enumerate(active_kv):
+                    kv_lens[s] = kv_l
+                    used_p = (kv_l + 255) // 256
+                    pages[s, :used_p] = np.arange(
+                        next_page, next_page + used_p, dtype=np.int32
+                    )
+                    rem = kv_l % 256
+                    if rem != 0:
+                        poisoned[next_page + used_p - 1, rem:] = nan_page[rem:]
+                    next_page += used_p
+
+                q_raw = jnp.asarray(
+                    rng.standard_normal((seq_bucket, 64, 128)), jnp.bfloat16
+                )
+                k_raw = quantize_kv(
+                    jnp.asarray(
+                        rng.standard_normal((seq_bucket, 8, 128)), jnp.bfloat16
+                    ),
+                    kv_dtype,
+                    k_scale,
+                )
+                v_raw = quantize_kv(
+                    jnp.asarray(
+                        rng.standard_normal((seq_bucket, 8, 128)), jnp.bfloat16
+                    ),
+                    kv_dtype,
+                    v_scale,
+                )
+                q_p, kv_m = prepare_inputs(q_raw, k_raw, v_raw)
+                q_p = jax.device_put(q_p, q_packed_sharding)
+                kv_m = jax.device_put(kv_m, kv_merged_sharding)
+
+                cu_q = np.array(
+                    [min(i, b_live) for i in range(seq_bucket + 1)], dtype=np.int32
+                )
+                meta = AttentionMetadata(
+                    jax.device_put(kv_lens, rep_sharding),
+                    (jax.device_put(pages.reshape(-1), rep_sharding),),
+                    jax.device_put(cu_q, rep_sharding),
+                    jax.device_put(
+                        np.array([b_live, b_live, b_live], dtype=np.int32),
+                        rep_sharding,
+                    ),
+                )
+                cache_d = jax.device_put(jnp.asarray(poisoned), cache_sharding)
+                step_inputs.append((active_kv, pages, q_p, kv_m, cache_d, meta))
+
+            mosaic_outs = []
+            counter = CompilationCounter()
+            try:
+                warm = None
+                for active_kv, _, q_p, kv_m, cache_d, meta in step_inputs:
+                    out_d, cache_out = mosaic_batched_decode(q_p, kv_m, cache_d, meta)
+                    out_d.block_until_ready()
+                    if warm is None:
+                        warm = counter.count
+                    else:
+                        assert counter.count == warm
+                    mosaic_outs.append((len(active_kv), out_d, cache_out))
+            finally:
+                counter.close()
+
+            for (b_live, out_d, cache_out), (
+                active_kv,
+                pages,
+                q_p,
+                kv_m,
+                _,
+                meta,
+            ) in zip(mosaic_outs, step_inputs, strict=True):
+                cache_host = np.asarray(cache_out, np.float32)
+                np.testing.assert_array_equal(cache_host[0], 0.0)
+                assert np.all(np.isnan(cache_host[-1]))
+                if b_live == 0:
+                    continue
+                ref_c = jax.device_put(jnp.asarray(clean_np), cache_sharding)
+                ref_p, ref_cache_out = ref_batched_decode(q_p, kv_m, ref_c, meta)
+                ref_unpacked = prepare_outputs(ref_p, 8, 128)
+                out_f32 = np.asarray(out_d[:b_live], np.float32)
+                assert not np.any(np.isnan(out_f32))
+                np.testing.assert_allclose(
+                    out_f32,
+                    np.asarray(ref_unpacked[:b_live], np.float32),
+                    rtol=rtol,
+                    atol=atol,
+                )
+                ref_cache_host = np.asarray(ref_cache_out, np.float32)
+                for s in (0, b_live - 1):
+                    pos = list(active_kv)[s] - 1
+                    pg = int(pages[s, pos // 256])
+                    np.testing.assert_array_equal(
+                        cache_host[pg, pos % 256], ref_cache_host[pg, pos % 256]
+                    )
 
     @pytest.mark.parametrize("kv_dtype", [jnp.float8_e4m3fn, jnp.bfloat16])
     def test_qwen3_tp2_mosaic_batched_mixed_parity_and_zero_recompile(
@@ -5345,9 +6964,13 @@ class TestTpuHardwareMosaic:
 
 
 class TestBatchedDecodeAttention:
-    def test_batched_decode_block_sizes_and_bucket_dispatch(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    @staticmethod
+    def _mock_tpu7x(
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        smem_capacity_bytes: int = 1024 * 1024,
+        vmem_limit_bytes: int = 64 * 1024 * 1024,
+    ):
         import importlib
 
         rpa_mod = importlib.import_module(
@@ -5357,44 +6980,101 @@ class TestBatchedDecodeAttention:
         monkeypatch.setattr(
             rpa_mod.pltpu,
             "get_tpu_info",
-            lambda: type("I", (), {"smem_capacity_bytes": 1024 * 1024})(),
+            lambda: type("I", (), {"smem_capacity_bytes": smem_capacity_bytes})(),
         )
         monkeypatch.setattr(
             rpa_mod,
             "_effective_vmem_limit",
-            lambda _v, _tv, vmem: 64 * 1024 * 1024 if vmem is None else vmem,
+            lambda _v, _tv, vmem: vmem_limit_bytes if vmem is None else vmem,
         )
+        return rpa_mod
 
-        # Verify bucket dispatch and lowered TPU7x kernel block selection on
-        # Qwen3-32B tp=2 per-die shapes (32 Q heads, 4 KV heads, head_dim=128).
-        for seq_bucket, kv_dtype, sw, expected_kernel in (
-            (8, jnp.float8_e4m3fn, None, "RPAd-p_256-bq_1_1-bkv_4096_4096"),
-            (16, jnp.float8_e4m3fn, None, "RPAd-snh-p256-b8-q1-k1280"),
-            (160, jnp.float8_e4m3fn, None, "RPAd-snh-p256-b8-q1-k1280"),
-            (16, jnp.bfloat16, None, "RPAd-snh-p256-b8-q1-k512"),
-            (16, jnp.float8_e4m3fn, 512, "RPAd-snh-p256-b8-q1-k768-sw512"),
+    def test_batched_decode_block_sizes_and_bucket_dispatch(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        rpa_mod = self._mock_tpu7x(monkeypatch)
+
+        # Default dispatch uses stock RPAd below B=16, (8, 512) at B=16, and runtime
+        # switched ((8, 1280), (16, 512)) at B>=32 on Qwen3-32B tp=2 per-die shapes.
+        for seq_bucket, pps, kv_dtype, sw, use_bd, expected_kernels, want_sched in (
+            (1, 9, jnp.float8_e4m3fn, None, None, ("RPAd-p_256-",), False),
+            (8, 9, jnp.float8_e4m3fn, None, None, ("RPAd-p_256-",), False),
+            (8, 37, jnp.float8_e4m3fn, None, None, ("RPAd-p_256-",), False),
+            (1, 9, jnp.float8_e4m3fn, None, True, ("RPAd-snh-p256-b8-q1-k512",), True),
+            (8, 37, jnp.float8_e4m3fn, None, True, ("RPAd-snh-p256-b8-q1-k512",), True),
+            (16, 9, jnp.float8_e4m3fn, None, None, ("RPAd-snh-p256-b8-q1-k512",), True),
+            (
+                16,
+                37,
+                jnp.float8_e4m3fn,
+                None,
+                None,
+                ("RPAd-snh-p256-b8-q1-k512",),
+                True,
+            ),
+            (
+                160,
+                9,
+                jnp.float8_e4m3fn,
+                None,
+                None,
+                ("RPAd-snh-p256-b8-q1-k1280", "RPAd-snh-p256-b16-q1-k512"),
+                True,
+            ),
+            (
+                160,
+                37,
+                jnp.float8_e4m3fn,
+                None,
+                None,
+                ("RPAd-snh-p256-b8-q1-k1280", "RPAd-snh-p256-b16-q1-k512"),
+                True,
+            ),
+            (16, 37, jnp.bfloat16, None, None, ("RPAd-snh-p256-b8-q1-k512",), True),
+            (
+                16,
+                37,
+                jnp.float8_e4m3fn,
+                512,
+                None,
+                ("RPAd-snh-p256-b8-q1-k512-sw512",),
+                True,
+            ),
+            (
+                320,
+                37,
+                jnp.float8_e4m3fn,
+                512,
+                None,
+                ("RPAd-snh-p256-b16-q1-k512-sw512",),
+                True,
+            ),
         ):
             cache = jnp.zeros(get_kv_cache_shape(4, 256, 4, 128, kv_dtype), kv_dtype)
             q = jnp.ones((seq_bucket, 32, 128), jnp.bfloat16)
             k = jnp.ones((seq_bucket, 4, 128), kv_dtype)
             jaxpr_str = str(
                 jax.make_jaxpr(
-                    lambda qi, ki, ci, _sw=sw: rpa_mod.ragged_paged_attention(
-                        qi,
-                        ki,
-                        ki,
-                        ci,
-                        jnp.ones((seq_bucket,), jnp.int32),
-                        jnp.zeros((seq_bucket * 37,), jnp.int32),
-                        jnp.arange(seq_bucket + 1, dtype=jnp.int32),
-                        jnp.array([1, 1, 1], jnp.int32),
-                        sliding_window=_sw,
-                        interpret=True,
+                    lambda qi, ki, ci, _sw=sw, _pps=pps, _ubd=use_bd: (
+                        rpa_mod.ragged_paged_attention(
+                            qi,
+                            ki,
+                            ki,
+                            ci,
+                            jnp.ones((seq_bucket,), jnp.int32),
+                            jnp.zeros((seq_bucket * _pps,), jnp.int32),
+                            jnp.arange(seq_bucket + 1, dtype=jnp.int32),
+                            jnp.array([1, 1, 1], jnp.int32),
+                            sliding_window=_sw,
+                            use_batched_decode=_ubd,
+                            interpret=True,
+                        )
                     )
                 )(q, k, cache)
             )
-            assert expected_kernel in jaxpr_str
-            assert ("rpa_metadata_schedule" in jaxpr_str) is (seq_bucket >= 16)
+            for expected_kernel in expected_kernels:
+                assert expected_kernel in jaxpr_str
+            assert ("rpa_metadata_schedule" in jaxpr_str) is want_sched
 
         with pytest.raises(ValueError, match="bq_sz == bq_csz == 1"):
             rpa_mod.ragged_paged_attention(
@@ -5411,13 +7091,43 @@ class TestBatchedDecodeAttention:
                 interpret=True,
             )
 
+        # Partial, non-positive, or rejected env override raises instead of silently falling back.
+        monkeypatch.setenv("RESIN_TPU_BATCHED_DECODE_BATCH_SIZE", "8")
+        with pytest.raises(ValueError, match="set both"):
+            rpa_mod._select_batched_decode_config(
+                jnp.bfloat16, jnp.float8_e4m3fn, 32, 4, 128, 256, 37, 320, tpu_version=7
+            )
+        monkeypatch.setenv("RESIN_TPU_BATCHED_DECODE_BKV_SZ", "0")
+        with pytest.raises(ValueError, match="invalid batched decode override"):
+            rpa_mod._select_batched_decode_config(
+                jnp.bfloat16, jnp.float8_e4m3fn, 32, 4, 128, 256, 37, 320, tpu_version=7
+            )
+        for bad_bsz, bad_bkv in (("8", "300"), ("64", "1280"), ("32", "256")):
+            monkeypatch.setenv("RESIN_TPU_BATCHED_DECODE_BATCH_SIZE", bad_bsz)
+            monkeypatch.setenv("RESIN_TPU_BATCHED_DECODE_BKV_SZ", bad_bkv)
+            with pytest.raises(ValueError, match="batched decode override .* rejected"):
+                rpa_mod._select_batched_decode_config(
+                    jnp.bfloat16,
+                    jnp.float8_e4m3fn,
+                    32,
+                    4,
+                    128,
+                    256,
+                    37,
+                    320,
+                    tpu_version=7,
+                    vmem_limit_bytes=64 * 1024 * 1024,
+                    smem_capacity_bytes=1024 * 1024,
+                )
+
     def test_batched_decode_vmem_estimate_and_bf16_softmax_variants(self) -> None:
         from resin.backend.tpu.kernels.ragged_paged_attention import (
             _batched_decode_vmem_estimate_bytes,
-            _get_batched_decode_block_sizes,
+            _select_batched_decode_config,
         )
 
         vmem_64m = 64 * 1024 * 1024
+        smem_1m = 1024 * 1024
 
         # Qwen3-32B tp=2 FP8 (32 Q, 4 KV, hd=128, bkv=1280, bsz=8): 2*kv + qk_f32
         # dominates softmax temporaries; bf16 online scratch halves (m, l, acc).
@@ -5446,9 +7156,43 @@ class TestBatchedDecodeAttention:
         assert est_4a == 59_424_768
         assert est_4a - est_4b == (2 * 32 * 128 + 32 * 128) * 2
 
-        # High-GQA shapes step down below 64 MiB and bf16 softmax unlocks larger bkv_sz.
+        # High-GQA shapes stay within the 50 MiB selector budget and bf16 softmax
+        # unlocks wider batching under a tight VMEM cap (31 MiB -> 24.22 MiB budget).
+        vmem_31m = 31 * 1024 * 1024
+        cfg_bf16 = _select_batched_decode_config(
+            jnp.bfloat16,
+            jnp.float8_e4m3fn,
+            128,
+            2,
+            128,
+            256,
+            37,
+            320,
+            tpu_version=7,
+            vmem_limit_bytes=vmem_31m,
+            smem_capacity_bytes=smem_1m,
+            bf16_qk_softmax=True,
+        )
+        cfg_f32 = _select_batched_decode_config(
+            jnp.bfloat16,
+            jnp.float8_e4m3fn,
+            128,
+            2,
+            128,
+            256,
+            37,
+            320,
+            tpu_version=7,
+            vmem_limit_bytes=vmem_31m,
+            smem_capacity_bytes=smem_1m,
+            bf16_qk_softmax=False,
+        )
+        assert cfg_bf16 is not None and cfg_f32 is not None
+        assert cfg_bf16.batch_size * cfg_bf16.bkv_sz > (
+            cfg_f32.batch_size * cfg_f32.bkv_sz
+        )
         for q_h, kv_h in ((64, 1), (128, 2)):
-            bkv_bf16, bsz_bf16 = _get_batched_decode_block_sizes(
+            cfg_sel = _select_batched_decode_config(
                 jnp.bfloat16,
                 jnp.float8_e4m3fn,
                 q_h,
@@ -5456,35 +7200,25 @@ class TestBatchedDecodeAttention:
                 128,
                 256,
                 37,
+                320,
                 tpu_version=7,
                 vmem_limit_bytes=vmem_64m,
-                bf16_qk_softmax=True,
-            )
-            bkv_f32, bsz_f32 = _get_batched_decode_block_sizes(
-                jnp.bfloat16,
-                jnp.float8_e4m3fn,
-                q_h,
-                kv_h,
-                128,
-                256,
-                37,
-                tpu_version=7,
-                vmem_limit_bytes=vmem_64m,
+                smem_capacity_bytes=smem_1m,
                 bf16_qk_softmax=False,
             )
-            assert bkv_bf16 > bkv_f32
+            assert cfg_sel is not None
             assert (
                 _batched_decode_vmem_estimate_bytes(
                     kv_h,
                     q_h // kv_h,
                     128,
-                    bsz_f32,
-                    bkv_f32,
+                    cfg_sel.batch_size,
+                    cfg_sel.bkv_sz,
                     jnp.bfloat16,
                     jnp.float8_e4m3fn,
                     bf16_qk_softmax=False,
                 )
-                < vmem_64m
+                <= 50 * 1024 * 1024
             )
 
         # Kernel naming and Pallas interpret numerical parity across f32, 4A, and 4B.
@@ -5937,6 +7671,975 @@ class TestBatchedDecodeAttention:
                 atol=2e-2,
             )
 
+    def test_select_batched_decode_config_invariants_and_fallback(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import importlib
+        import math
+
+        rpa_mod = importlib.import_module(
+            "resin.backend.tpu.kernels.ragged_paged_attention"
+        )
+        vmem_64m = 64 * 1024 * 1024
+        vmem_50m = 50 * 1024 * 1024
+        smem_1m = 1024 * 1024
+
+        shapes = (
+            (32, 4, 128, jnp.float8_e4m3fn),
+            (32, 4, 128, jnp.bfloat16),
+            (64, 8, 128, jnp.float8_e4m3fn),
+            (64, 8, 128, jnp.bfloat16),
+            (16, 1, 128, jnp.float8_e4m3fn),
+            (64, 1, 128, jnp.float8_e4m3fn),
+            (16, 2, 256, jnp.float8_e4m3fn),
+        )
+        buckets = (1, 8, 16, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320)
+        for q_h, kv_h, hd, kv_dt in shapes:
+            for b in buckets:
+                for pps in (1, 9, 37, 64):
+                    for ps in (128, 256, 512):
+                        min_unit = math.lcm(ps, 128)
+                        for sw in (None, 512, 4096):
+                            cfg = rpa_mod._select_batched_decode_config(
+                                jnp.bfloat16,
+                                kv_dt,
+                                q_h,
+                                kv_h,
+                                hd,
+                                ps,
+                                pps,
+                                b,
+                                sliding_window=sw,
+                                tpu_version=7,
+                                vmem_limit_bytes=vmem_64m,
+                                smem_capacity_bytes=smem_1m,
+                            )
+                            assert cfg is not None
+                            assert cfg.bkv_sz >= min_unit
+                            assert cfg.bkv_sz % min_unit == 0
+                            est = rpa_mod._batched_decode_vmem_estimate_bytes(
+                                kv_h,
+                                q_h // kv_h,
+                                hd,
+                                cfg.batch_size,
+                                cfg.bkv_sz,
+                                jnp.bfloat16,
+                                kv_dt,
+                            )
+                            max_est = (
+                                int(vmem_64m * 0.90)
+                                if (cfg.batch_size, cfg.bkv_sz) == (8, 1280)
+                                else vmem_50m
+                            )
+                            assert est <= max_est
+                            assert 20 * 1024 * 1024 <= cfg.vmem_limit_bytes <= vmem_64m
+                            if b >= 32:
+                                assert cfg.max_steps_ub >= 256
+
+        for b, pps, want_pairs in (
+            (1, 9, ((8, 512, 31),)),
+            (8, 9, ((8, 512, 31),)),
+            (1, 37, ((8, 512, 31),)),
+            (8, 37, ((8, 512, 31),)),
+            (16, 9, ((8, 512, 31),)),
+            (16, 37, ((8, 512, 31),)),
+            (32, 9, ((8, 1280, 64), (16, 512, 54))),
+            (320, 9, ((8, 1280, 64), (16, 512, 54))),
+            (320, 37, ((8, 1280, 64), (16, 512, 54))),
+        ):
+            cfgs = rpa_mod._select_batched_decode_configs(
+                jnp.bfloat16,
+                jnp.float8_e4m3fn,
+                32,
+                4,
+                128,
+                256,
+                pps,
+                b,
+                allow_below_min_seqs=True,
+                tpu_version=7,
+                vmem_limit_bytes=vmem_64m,
+                smem_capacity_bytes=smem_1m,
+            )
+            assert len(cfgs) == len(want_pairs)
+            for cfg, (want_bsz, want_bkv, want_vmem_mib) in zip(
+                cfgs, want_pairs, strict=True
+            ):
+                assert (cfg.batch_size, cfg.bkv_sz) == (want_bsz, want_bkv)
+                assert cfg.vmem_limit_bytes == want_vmem_mib * 1024 * 1024
+            cfg0 = rpa_mod._select_batched_decode_config(
+                jnp.bfloat16,
+                jnp.float8_e4m3fn,
+                32,
+                4,
+                128,
+                256,
+                pps,
+                b,
+                tpu_version=7,
+                vmem_limit_bytes=vmem_64m,
+                smem_capacity_bytes=smem_1m,
+            )
+            assert cfg0 == cfgs[0]
+
+        # Extreme >50 MiB shape (32 Q, 8 KV, hd=512, bf16) falls back cleanly.
+        assert (
+            rpa_mod._select_batched_decode_config(
+                jnp.bfloat16,
+                jnp.bfloat16,
+                32,
+                8,
+                512,
+                256,
+                37,
+                32,
+                tpu_version=7,
+                vmem_limit_bytes=vmem_64m,
+                smem_capacity_bytes=smem_1m,
+            )
+            is None
+        )
+        self._mock_tpu7x(
+            monkeypatch, smem_capacity_bytes=smem_1m, vmem_limit_bytes=vmem_64m
+        )
+        cache_big = jnp.zeros(
+            get_kv_cache_shape(4, 256, 8, 512, jnp.bfloat16), jnp.bfloat16
+        )
+        q_big = jnp.ones((32, 32, 512), jnp.bfloat16)
+        k_big = jnp.ones((32, 8, 512), jnp.bfloat16)
+        fallback_jaxpr = str(
+            jax.make_jaxpr(
+                lambda qi, ki, ci: rpa_mod.ragged_paged_attention(
+                    qi,
+                    ki,
+                    ki,
+                    ci,
+                    jnp.ones((32,), jnp.int32),
+                    jnp.zeros((32 * 37,), jnp.int32),
+                    jnp.arange(33, dtype=jnp.int32),
+                    jnp.array([1, 1, 1], jnp.int32),
+                    use_batched_mixed=False,
+                    interpret=True,
+                )
+            )(q_big, k_big, cache_big)
+        )
+        assert "RPAd-p_256-" in fallback_jaxpr
+        assert "rpa_metadata_schedule" not in fallback_jaxpr
+        with pytest.raises(ValueError, match="no batched decode config fits"):
+            rpa_mod.ragged_paged_attention(
+                q_big,
+                k_big,
+                k_big,
+                cache_big,
+                jnp.ones((32,), jnp.int32),
+                jnp.zeros((32 * 37,), jnp.int32),
+                jnp.arange(33, dtype=jnp.int32),
+                jnp.array([1, 1, 1], jnp.int32),
+                use_batched_decode=True,
+                use_batched_mixed=False,
+                interpret=True,
+            )
+
+    def test_pallas_interpret_batched_decode_short_steps(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        rpa_mod = self._mock_tpu7x(monkeypatch)
+
+        rng = np.random.default_rng(2027)
+        page_size, pages_per_seq, max_seqs = 256, 9, 8
+        total_pages = max_seqs * pages_per_seq + 4
+        q_heads, kv_heads, head_dim = 8, 1, 128
+        sm_scale = head_dim**-0.5
+        k_scale, v_scale = 0.5, 0.25
+
+        cache_shape = get_kv_cache_shape(
+            total_pages, page_size, kv_heads, head_dim, jnp.float8_e4m3fn
+        )
+        clean_cache = np.array(
+            quantize_kv(
+                jnp.asarray(rng.standard_normal(cache_shape) * 0.25, jnp.float32),
+                jnp.float8_e4m3fn,
+            ),
+            copy=True,
+        )
+        clean_cache[0] = 0
+        nan_fp8 = np.asarray(jnp.full((), jnp.nan, dtype=jnp.float8_e4m3fn))
+
+        pages = np.full((max_seqs, pages_per_seq), total_pages - 1, dtype=np.int32)
+        for s in range(max_seqs):
+            pages[s] = np.arange(
+                1 + s * pages_per_seq, 1 + (s + 1) * pages_per_seq, dtype=np.int32
+            )
+
+        q = jnp.asarray(
+            rng.standard_normal((max_seqs, q_heads, head_dim)), jnp.bfloat16
+        )
+        k = jnp.asarray(
+            rng.standard_normal((max_seqs, kv_heads, head_dim)), jnp.bfloat16
+        )
+        v = jnp.asarray(
+            rng.standard_normal((max_seqs, kv_heads, head_dim)), jnp.bfloat16
+        )
+
+        # Run actual_steps of 3, 2, 1, 1, 0 (bsz=8, bkv_sz=512) so triple-buffer
+        # slots 0..2 hold prior data before bounded zeroing executes.
+        active_profiles: tuple[tuple[int, ...], ...] = (
+            (2048, 2048, 2048, 2048, 1383),
+            (2048, 2048, 1383),
+            (1025, 1025, 513),
+            (257,),
+            (),
+        )
+        for active_kv in active_profiles:
+            b_live = len(active_kv)
+            kv_lens = np.zeros(max_seqs, dtype=np.int32)
+            poisoned = clean_cache.copy()
+            poisoned[-1] = nan_fp8
+            for s, kv_l in enumerate(active_kv):
+                kv_lens[s] = kv_l
+                used_p = (kv_l + page_size - 1) // page_size
+                rem = kv_l % page_size
+                if rem != 0:
+                    poisoned[pages[s, used_p - 1], rem:] = nan_fp8
+                for unused_p in range(used_p, pages_per_seq):
+                    poisoned[pages[s, unused_p]] = nan_fp8
+            cu_q = np.array(
+                [min(i, b_live) for i in range(max_seqs + 1)], dtype=np.int32
+            )
+            dist = np.array([b_live, b_live, b_live], dtype=np.int32)
+
+            out, upd_cache = rpa_mod.ragged_paged_attention(
+                q,
+                k,
+                v,
+                jnp.asarray(poisoned),
+                jnp.asarray(kv_lens),
+                jnp.asarray(pages.reshape(-1)),
+                jnp.asarray(cu_q),
+                jnp.asarray(dist),
+                sm_scale=sm_scale,
+                soft_cap=30.0,
+                k_scale=k_scale,
+                v_scale=v_scale,
+                use_batched_decode=True,
+                use_batched_mixed=False,
+                disable_bounds_checks=False,
+                disable_semaphore_checks=False,
+                interpret=True,
+            )
+            upd_host = np.asarray(upd_cache, np.float32)
+            np.testing.assert_array_equal(upd_host[0], 0.0)
+            assert np.all(np.isnan(upd_host[-1]))
+            if b_live == 0:
+                continue
+            ref_out, ref_upd = _reference_rpa(
+                np.asarray(q),
+                np.asarray(k),
+                np.asarray(v),
+                clean_cache,
+                kv_lens,
+                pages.reshape(-1),
+                cu_q,
+                dist,
+                sm_scale=sm_scale,
+                soft_cap=30.0,
+                k_scale=k_scale,
+                v_scale=v_scale,
+            )
+            out_f32 = np.asarray(out[:b_live], np.float32)
+            assert not np.any(np.isnan(out_f32))
+            np.testing.assert_allclose(
+                out_f32,
+                np.asarray(ref_out[:b_live], np.float32),
+                rtol=2e-2,
+                atol=3e-2,
+            )
+            ref_upd_host = np.asarray(ref_upd, np.float32)
+            for s in (0, b_live - 1):
+                pos = int(kv_lens[s]) - 1
+                pg = int(pages[s, pos // page_size])
+                np.testing.assert_array_equal(
+                    upd_host[pg, pos % page_size], ref_upd_host[pg, pos % page_size]
+                )
+
+    def test_tpu7x_offline_mosaic_export_batched_decode_invariants(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import re
+
+        from jax import export
+        from jax._src.pallas.mosaic import (
+            lowering as mosaic_lowering,
+        )
+        from jax._src.pallas.mosaic import (
+            pallas_call_registration,
+            tpu_info,
+        )
+
+        v7x_info = tpu_info.get_tpu_info_for_chip(tpu_info.ChipVersion("7x"), 1)
+        rpa_mod = self._mock_tpu7x(monkeypatch)
+        monkeypatch.setattr(rpa_mod.pltpu, "get_tpu_info", lambda: v7x_info)
+        orig_lower = pallas_call_registration.mosaic.lower_module_to_custom_call
+        captured: dict[str, tuple[str, int | None]] = {}
+
+        def _spy_lower(*args: Any, **kwargs: Any) -> Any:
+            name = str(kwargs["kernel_name"])
+            mod_str = str(kwargs["module"])
+            vmem = kwargs.get("vmem_limit_bytes")
+            captured[name] = (mod_str, vmem if isinstance(vmem, int) else None)
+            return orig_lower(*args, **kwargs)
+
+        monkeypatch.setattr(tpu_info, "get_tpu_info", lambda: v7x_info)
+        monkeypatch.setattr(mosaic_lowering.tpu_info, "get_tpu_info", lambda: v7x_info)
+        monkeypatch.setattr(
+            pallas_call_registration.tpu_info, "get_tpu_info", lambda: v7x_info
+        )
+        monkeypatch.setattr(
+            pallas_call_registration.mosaic,
+            "lower_module_to_custom_call",
+            _spy_lower,
+        )
+
+        cache_shape = get_kv_cache_shape(64, 256, 4, 128, jnp.float8_e4m3fn)
+        for (
+            seq_bucket,
+            pps,
+            sw,
+            soft_cap,
+            q_scale,
+            use_bd,
+            want_specs,
+        ) in (
+            (1, 9, None, None, None, True, (("RPAd-snh-p256-b8-q1-k512", 31, 8),)),
+            (8, 9, None, None, None, True, (("RPAd-snh-p256-b8-q1-k512", 31, 8),)),
+            (8, 9, 512, 30.0, 0.5, True, (("RPAd-snh-p256-b8-q1-k512-sw512", 31, 8),)),
+            (8, 37, None, None, None, True, (("RPAd-snh-p256-b8-q1-k512", 31, 8),)),
+            (16, 9, None, None, None, None, (("RPAd-snh-p256-b8-q1-k512", 31, 8),)),
+            (16, 37, None, None, None, None, (("RPAd-snh-p256-b8-q1-k512", 31, 8),)),
+            (
+                320,
+                9,
+                None,
+                None,
+                None,
+                None,
+                (
+                    ("RPAd-snh-p256-b8-q1-k1280", 64, 8),
+                    ("RPAd-snh-p256-b16-q1-k512", 54, 16),
+                ),
+            ),
+            (
+                320,
+                37,
+                None,
+                None,
+                None,
+                None,
+                (
+                    ("RPAd-snh-p256-b8-q1-k1280", 64, 8),
+                    ("RPAd-snh-p256-b16-q1-k512", 54, 16),
+                ),
+            ),
+        ):
+            captured.clear()
+            exp = export.export(
+                jax.jit(
+                    lambda q, k, v, c, kl, pi, cq, d, _sw=sw, _sc=soft_cap, _qs=q_scale, _ubd=use_bd: (
+                        rpa_mod.ragged_paged_attention(
+                            q,
+                            k,
+                            v,
+                            c,
+                            kl,
+                            pi,
+                            cq,
+                            d,
+                            sm_scale=128**-0.5,
+                            sliding_window=_sw,
+                            soft_cap=_sc,
+                            q_scale=_qs,
+                            k_scale=1.0,
+                            v_scale=1.0,
+                            use_batched_decode=_ubd,
+                        )
+                    )
+                ),
+                platforms=["tpu"],
+            )(
+                jax.ShapeDtypeStruct((seq_bucket, 32, 128), jnp.bfloat16),
+                jax.ShapeDtypeStruct((seq_bucket, 4, 128), jnp.float8_e4m3fn),
+                jax.ShapeDtypeStruct((seq_bucket, 4, 128), jnp.float8_e4m3fn),
+                jax.ShapeDtypeStruct(cache_shape, jnp.float8_e4m3fn),
+                jax.ShapeDtypeStruct((seq_bucket,), jnp.int32),
+                jax.ShapeDtypeStruct((seq_bucket * pps,), jnp.int32),
+                jax.ShapeDtypeStruct((seq_bucket + 1,), jnp.int32),
+                jax.ShapeDtypeStruct((3,), jnp.int32),
+            )
+            hlo_mlir = exp.mlir_module()
+            assert "tpu_custom_call" in hlo_mlir
+            assert "rpa_metadata_schedule" in captured
+            assert hlo_mlir.count('kernel_name = "rpa_metadata_schedule"') == 1
+            if len(want_specs) == 2:
+                assert "stablehlo.case" in hlo_mlir
+            for want_name, want_vmem_mib, want_bsz in want_specs:
+                assert want_name in captured
+                mosaic_txt, vmem_bytes = captured[want_name]
+                assert vmem_bytes == want_vmem_mib * 1024 * 1024
+                # Straight-line output epilogue: reciprocal per lane, no per-lane scf.if branch.
+                assert mosaic_txt.count("tpu.reciprocal") >= want_bsz
+                assert mosaic_txt.count("scf.if") < want_bsz
+                assert mosaic_txt.count("scf.for") >= 7
+                # No vector<...xi1> result-typed select ops.
+                for sel_sig in re.findall(
+                    r"arith\.select[^\n]*?:\s*([^\n]+)", mosaic_txt
+                ):
+                    assert not sel_sig.strip().endswith("xi1>")
+
+    def test_pallas_interpret_all_decode_buckets_up_to_320_and_kv_9216(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        rpa_mod = self._mock_tpu7x(monkeypatch)
+
+        rng = np.random.default_rng(2029)
+        page_size = 256
+        q_heads, kv_heads, head_dim = 8, 1, 128
+        sm_scale = head_dim**-0.5
+        k_scale, v_scale = 0.5, 0.25
+        total_pages = 520
+        cache_shape = get_kv_cache_shape(
+            total_pages, page_size, kv_heads, head_dim, jnp.float8_e4m3fn
+        )
+        clean_cache = np.array(
+            quantize_kv(
+                jnp.asarray(rng.standard_normal(cache_shape) * 0.25, jnp.float32),
+                jnp.float8_e4m3fn,
+            ),
+            copy=True,
+        )
+        clean_cache[0] = 0
+        nan_fp8 = np.asarray(jnp.full((), jnp.nan, dtype=jnp.float8_e4m3fn))
+
+        def _build_step(
+            seq_bucket: int, pages_per_seq: int, kv_profile: tuple[int, ...]
+        ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+            b_live = len(kv_profile)
+            poisoned = clean_cache.copy()
+            poisoned[-1] = nan_fp8
+            pages = np.full(
+                (seq_bucket, pages_per_seq), total_pages - 1, dtype=np.int32
+            )
+            kv_lens = np.zeros(seq_bucket, dtype=np.int32)
+            next_page = 1
+            for s, kv_l in enumerate(kv_profile):
+                kv_lens[s] = kv_l
+                used_p = (kv_l + page_size - 1) // page_size
+                if s < 6:
+                    pages[s, :used_p] = np.arange(
+                        next_page, next_page + used_p, dtype=np.int32
+                    )
+                    rem = kv_l % page_size
+                    if rem != 0:
+                        poisoned[next_page + used_p - 1, rem:] = nan_fp8
+                    next_page += used_p
+                else:
+                    # Share read-only prefix pages + unique tail page per sequence.
+                    if used_p > 1:
+                        pages[s, : used_p - 1] = np.arange(1, used_p, dtype=np.int32)
+                    pages[s, used_p - 1] = next_page
+                    rem = kv_l % page_size
+                    if rem != 0:
+                        poisoned[next_page, rem:] = nan_fp8
+                    next_page += 1
+            cu_q = np.array(
+                [min(i, b_live) for i in range(seq_bucket + 1)], dtype=np.int32
+            )
+            dist = np.array([b_live, b_live, b_live], dtype=np.int32)
+            return poisoned, kv_lens, pages.reshape(-1), cu_q, dist
+
+        # 1. Short-horizon (pps=9, up to 2048) and long-horizon (pps=37, up to 9216)
+        # across B=1..320 with zero recompilation inside padded buckets 8 and 320.
+        for seq_bucket, pps, live_batches in (
+            (8, 9, (1, 3, 8)),
+            (8, 37, (1, 8)),
+            (320, 37, (1, 8, 16, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320)),
+        ):
+            q = jnp.asarray(
+                rng.standard_normal((seq_bucket, q_heads, head_dim)), jnp.bfloat16
+            )
+            k = jnp.asarray(
+                rng.standard_normal((seq_bucket, kv_heads, head_dim)), jnp.bfloat16
+            )
+            v = jnp.asarray(
+                rng.standard_normal((seq_bucket, kv_heads, head_dim)), jnp.bfloat16
+            )
+            step_fn = jax.jit(
+                lambda qi, ki, vi, ci, kl, pi, cq, d: rpa_mod.ragged_paged_attention(
+                    qi,
+                    ki,
+                    vi,
+                    ci,
+                    kl,
+                    pi,
+                    cq,
+                    d,
+                    sm_scale=sm_scale,
+                    k_scale=k_scale,
+                    v_scale=v_scale,
+                    use_batched_decode=True,
+                    use_batched_mixed=False,
+                    disable_bounds_checks=False,
+                    disable_semaphore_checks=False,
+                    interpret=True,
+                )
+            )
+            prepared_steps = []
+            for b_live in live_batches:
+                head_kvs = (
+                    (2048, 1383, 513, 257, 256, 1)
+                    if pps == 9
+                    else (9216, 8192, 4097, 4096, 1383, 513, 257, 1)
+                )
+                prof = tuple(head_kvs[i % len(head_kvs)] for i in range(b_live))
+                prof = prof[:6] + tuple(
+                    (257 if i % 2 == 0 else 512) for i in range(max(0, b_live - 6))
+                )
+                poisoned, kv_lens, flat_pages, cu_q, dist = _build_step(
+                    seq_bucket, pps, prof
+                )
+                prepared_steps.append(
+                    (
+                        b_live,
+                        kv_lens,
+                        flat_pages,
+                        cu_q,
+                        dist,
+                        jnp.asarray(poisoned),
+                        jnp.asarray(kv_lens),
+                        jnp.asarray(flat_pages),
+                        jnp.asarray(cu_q),
+                        jnp.asarray(dist),
+                    )
+                )
+
+            step_outs = []
+            counter = CompilationCounter()
+            try:
+                warm = None
+                for (
+                    b_live,
+                    kv_lens,
+                    flat_pages,
+                    cu_q,
+                    dist,
+                    poisoned_jax,
+                    kv_lens_jax,
+                    flat_pages_jax,
+                    cu_q_jax,
+                    dist_jax,
+                ) in prepared_steps:
+                    out, _ = step_fn(
+                        q,
+                        k,
+                        v,
+                        poisoned_jax,
+                        kv_lens_jax,
+                        flat_pages_jax,
+                        cu_q_jax,
+                        dist_jax,
+                    )
+                    out.block_until_ready()
+                    if warm is None:
+                        warm = counter.count
+                    else:
+                        assert counter.count == warm
+                    step_outs.append((b_live, kv_lens, flat_pages, cu_q, dist, out))
+            finally:
+                counter.close()
+
+            for b_live, kv_lens, flat_pages, cu_q, dist, out in step_outs:
+                ref_out, _ = _reference_rpa(
+                    np.asarray(q),
+                    np.asarray(k),
+                    np.asarray(v),
+                    clean_cache,
+                    kv_lens,
+                    flat_pages,
+                    cu_q,
+                    dist,
+                    sm_scale=sm_scale,
+                    k_scale=k_scale,
+                    v_scale=v_scale,
+                )
+                out_f32 = np.asarray(out[:b_live], np.float32)
+                assert not np.any(np.isnan(out_f32))
+                np.testing.assert_allclose(
+                    out_f32,
+                    np.asarray(ref_out[:b_live], np.float32),
+                    rtol=2e-2,
+                    atol=3e-2,
+                )
+
+        # 2. Standalone static decode buckets across every distinct (bsz, bkv) tier
+        # (B=1, 16, 32, 96) in interpret=True plus jaxpr verification across all
+        # remaining static buckets up to 320.
+        for seq_bucket in (1, 16, 32, 96):
+            q = jnp.asarray(
+                rng.standard_normal((seq_bucket, q_heads, head_dim)), jnp.bfloat16
+            )
+            k = jnp.asarray(
+                rng.standard_normal((seq_bucket, kv_heads, head_dim)), jnp.bfloat16
+            )
+            v = jnp.asarray(
+                rng.standard_normal((seq_bucket, kv_heads, head_dim)), jnp.bfloat16
+            )
+            prof = ((9216, 4097, 1383, 513, 257, 1)[:seq_bucket]) + tuple(
+                257 for _ in range(max(0, seq_bucket - 6))
+            )
+            poisoned, kv_lens, flat_pages, cu_q, dist = _build_step(
+                seq_bucket, 37, prof
+            )
+            out, _ = rpa_mod.ragged_paged_attention(
+                q,
+                k,
+                v,
+                jnp.asarray(poisoned),
+                jnp.asarray(kv_lens),
+                jnp.asarray(flat_pages),
+                jnp.asarray(cu_q),
+                jnp.asarray(dist),
+                sm_scale=sm_scale,
+                k_scale=k_scale,
+                v_scale=v_scale,
+                use_batched_mixed=False,
+                disable_bounds_checks=False,
+                disable_semaphore_checks=False,
+                interpret=True,
+            )
+            ref_out, _ = _reference_rpa(
+                np.asarray(q),
+                np.asarray(k),
+                np.asarray(v),
+                clean_cache,
+                kv_lens,
+                flat_pages,
+                cu_q,
+                dist,
+                sm_scale=sm_scale,
+                k_scale=k_scale,
+                v_scale=v_scale,
+            )
+            out_f32 = np.asarray(out[:seq_bucket], np.float32)
+            assert not np.any(np.isnan(out_f32))
+            np.testing.assert_allclose(
+                out_f32,
+                np.asarray(ref_out[:seq_bucket], np.float32),
+                rtol=2e-2,
+                atol=3e-2,
+            )
+        for seq_bucket in (64, 128, 160, 192, 224, 256, 288):
+            jaxpr_str = str(
+                jax.make_jaxpr(
+                    lambda qi, ki, ci: rpa_mod.ragged_paged_attention(
+                        qi,
+                        ki,
+                        ki,
+                        ci,
+                        jnp.ones((seq_bucket,), jnp.int32),
+                        jnp.zeros((seq_bucket * 37,), jnp.int32),
+                        jnp.arange(seq_bucket + 1, dtype=jnp.int32),
+                        jnp.array([seq_bucket, seq_bucket, seq_bucket], jnp.int32),
+                        sm_scale=sm_scale,
+                        k_scale=k_scale,
+                        v_scale=v_scale,
+                        use_batched_mixed=False,
+                        interpret=True,
+                    )
+                )(
+                    jnp.ones((seq_bucket, q_heads, head_dim), jnp.bfloat16),
+                    jnp.ones((seq_bucket, kv_heads, head_dim), jnp.bfloat16),
+                    jnp.zeros(cache_shape, jnp.float8_e4m3fn),
+                )
+            )
+            assert "RPAd-snh-p256-b8-q1-k1280" in jaxpr_str
+
+    def test_select_batched_decode_configs_and_branch_idx(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        rpa_mod = self._mock_tpu7x(monkeypatch)
+        vmem_64m = 64 * 1024 * 1024
+        smem_1m = 1024 * 1024
+
+        def _sel(
+            b: int, pps: int, *, sw: int | None = None, kv_dt: Any = jnp.float8_e4m3fn
+        ):
+            return tuple(
+                (c.batch_size, c.bkv_sz)
+                for c in rpa_mod._select_batched_decode_configs(
+                    jnp.bfloat16,
+                    kv_dt,
+                    32,
+                    4,
+                    128,
+                    256,
+                    pps,
+                    b,
+                    sliding_window=sw,
+                    tpu_version=7,
+                    vmem_limit_bytes=vmem_64m,
+                    smem_capacity_bytes=smem_1m,
+                )
+            )
+
+        assert _sel(8, 9) == ()
+        assert _sel(8, 37) == ()
+        assert _sel(16, 9) == ((8, 512),)
+        assert _sel(16, 37) == ((8, 512),)
+        for b in (32, 64, 160, 320):
+            assert _sel(b, 9) == ((8, 1280), (16, 512))
+            assert _sel(b, 37) == ((8, 1280), (16, 512))
+        assert _sel(320, 37, sw=1024) == ((16, 512),)
+        assert _sel(320, 37, sw=1280) == ((8, 1280),)
+        assert _sel(320, 37, sw=2048) == ((8, 1280), (16, 512))
+        assert _sel(320, 37, kv_dt=jnp.bfloat16) == ((8, 512),)
+
+        monkeypatch.setenv("RESIN_TPU_BATCHED_DECODE_BATCH_SIZE", "8")
+        monkeypatch.setenv("RESIN_TPU_BATCHED_DECODE_BKV_SZ", "1280")
+        assert _sel(8, 37) == ()
+        assert _sel(320, 9) == ((8, 1280),)
+        monkeypatch.delenv("RESIN_TPU_BATCHED_DECODE_BATCH_SIZE")
+        monkeypatch.delenv("RESIN_TPU_BATCHED_DECODE_BKV_SZ")
+
+        cfg_long, cfg_short = rpa_mod._select_batched_decode_configs(
+            jnp.bfloat16,
+            jnp.float8_e4m3fn,
+            32,
+            4,
+            128,
+            256,
+            37,
+            320,
+            tpu_version=7,
+            vmem_limit_bytes=vmem_64m,
+            smem_capacity_bytes=smem_1m,
+        )
+        dist_320 = jnp.array([320, 320, 320], dtype=jnp.int32)
+        assert (
+            int(
+                rpa_mod._batched_decode_branch_idx(
+                    jnp.full((320,), 1400, dtype=jnp.int32),
+                    jnp.array([0, 0, 0], dtype=jnp.int32),
+                    cfg_long=cfg_long,
+                    cfg_short=cfg_short,
+                )
+            )
+            == 0
+        )
+        for kv_val, want in (
+            (256, 2),
+            (1024, 2),
+            (1025, 1),
+            (1280, 1),
+            (1281, 2),
+            (2048, 2),
+            (2300, 1),
+            (2800, 2),
+            (3500, 1),
+            (3950, 2),
+            (4200, 1),
+            (8192, 1),
+        ):
+            got = int(
+                rpa_mod._batched_decode_branch_idx(
+                    jnp.full((320,), kv_val, dtype=jnp.int32),
+                    dist_320,
+                    cfg_long=cfg_long,
+                    cfg_short=cfg_short,
+                )
+            )
+            assert got == want, f"kv={kv_val}: got={got}, want={want}"
+
+        # HBM-bound KV>4096 at partial active batch (e.g. 160 active in bucket 320) stays on long (1).
+        kv_160_6500 = jnp.where(jnp.arange(320) < 160, 6500, 0).astype(jnp.int32)
+        assert (
+            int(
+                rpa_mod._batched_decode_branch_idx(
+                    kv_160_6500,
+                    jnp.array([160, 160, 160], dtype=jnp.int32),
+                    cfg_long=cfg_long,
+                    cfg_short=cfg_short,
+                )
+            )
+            == 1
+        )
+
+        # Ragged [820..1024] + s crossover from long (1) to short (2) as >120 seqs cross 1,280.
+        ragged_base = jnp.concatenate(
+            [
+                jnp.linspace(820, 970, 160, dtype=jnp.int32),
+                jnp.linspace(980, 1024, 160, dtype=jnp.int32),
+            ]
+        )
+        assert (
+            int(
+                rpa_mod._batched_decode_branch_idx(
+                    ragged_base + 256,
+                    dist_320,
+                    cfg_long=cfg_long,
+                    cfg_short=cfg_short,
+                )
+            )
+            == 1
+        )
+        assert (
+            int(
+                rpa_mod._batched_decode_branch_idx(
+                    ragged_base + 310,
+                    dist_320,
+                    cfg_long=cfg_long,
+                    cfg_short=cfg_short,
+                )
+            )
+            == 2
+        )
+
+        # Sliding window straddling 5 x 512 tiles vs 2 x 1280 tiles chooses long (1).
+        assert (
+            int(
+                rpa_mod._batched_decode_branch_idx(
+                    jnp.full((320,), 5000, dtype=jnp.int32),
+                    dist_320,
+                    cfg_long=cfg_long,
+                    cfg_short=cfg_short,
+                    sliding_window=2048,
+                )
+            )
+            == 1
+        )
+
+    def test_pallas_interpret_runtime_switched_decode_multi_regime_zero_recompile(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        rpa_mod = self._mock_tpu7x(monkeypatch)
+        rng = np.random.default_rng(2030)
+        seq_bucket, pps, page_size = 32, 18, 256
+        total_pages = seq_bucket * pps + 4
+        q_heads, kv_heads, head_dim = 32, 4, 128
+        sm_scale = head_dim**-0.5
+        k_scale, v_scale = 0.5, 0.25
+
+        cache_shape = get_kv_cache_shape(
+            total_pages, page_size, kv_heads, head_dim, jnp.float8_e4m3fn
+        )
+        clean_cache = np.array(
+            quantize_kv(
+                jnp.asarray(rng.standard_normal(cache_shape) * 0.25, jnp.float32),
+                jnp.float8_e4m3fn,
+            ),
+            copy=True,
+        )
+        clean_cache[0] = 0
+        nan_fp8 = np.asarray(jnp.full((), jnp.nan, dtype=jnp.float8_e4m3fn))
+        poisoned_cache = clean_cache.copy()
+        poisoned_cache[-1] = nan_fp8
+
+        pages = np.full((seq_bucket, pps), total_pages - 1, dtype=np.int32)
+        for s in range(seq_bucket):
+            # Max kv_val=4200 uses 17 pages (16 full + 104 slots); leave page slot 17
+            # pointing to NaN page and poison partial-page tail slots >= 104.
+            pages[s, :17] = np.arange(1 + s * pps, 1 + s * pps + 17, dtype=np.int32)
+            poisoned_cache[1 + s * pps + 16, 104:] = nan_fp8
+        flat_pages = jnp.asarray(pages.reshape(-1))
+        cache_dev = jnp.asarray(poisoned_cache)
+
+        @jax.jit
+        def jit_switched_decode(
+            q, k, v, kv_cache, kv_lens, page_indices, cu_q_lens, dist
+        ):
+            return rpa_mod.ragged_paged_attention(
+                q,
+                k,
+                v,
+                kv_cache,
+                kv_lens,
+                page_indices,
+                cu_q_lens,
+                dist,
+                sm_scale=sm_scale,
+                k_scale=k_scale,
+                v_scale=v_scale,
+                use_batched_mixed=False,
+                disable_bounds_checks=False,
+                disable_semaphore_checks=False,
+                interpret=True,
+            )
+
+        for active, kv_val in (
+            (0, 0),
+            (32, 1024),
+            (32, 1280),
+            (32, 1400),
+            (32, 2300),
+            (32, 2800),
+            (32, 4200),
+        ):
+            q = jnp.asarray(
+                rng.standard_normal((seq_bucket, q_heads, head_dim)) * 0.2,
+                jnp.bfloat16,
+            )
+            k = quantize_kv(
+                jnp.asarray(
+                    rng.standard_normal((seq_bucket, kv_heads, head_dim)) * 0.2,
+                    jnp.bfloat16,
+                ),
+                jnp.float8_e4m3fn,
+                k_scale,
+            )
+            v = quantize_kv(
+                jnp.asarray(
+                    rng.standard_normal((seq_bucket, kv_heads, head_dim)) * 0.2,
+                    jnp.bfloat16,
+                ),
+                jnp.float8_e4m3fn,
+                v_scale,
+            )
+            kv_lens = jnp.where(jnp.arange(seq_bucket) < active, kv_val, 0).astype(
+                jnp.int32
+            )
+            cu_q = jnp.array(
+                [min(i, active) for i in range(seq_bucket + 1)], dtype=jnp.int32
+            )
+            dist = jnp.array([active, active, active], dtype=jnp.int32)
+
+            out, new_cache = jit_switched_decode(
+                q, k, v, cache_dev, kv_lens, flat_pages, cu_q, dist
+            )
+            assert jit_switched_decode._cache_size() == 1
+            if active == 0:
+                assert jnp.array_equal(out, q)
+                assert jnp.array_equal(new_cache, cache_dev, equal_nan=True)
+            else:
+                ref_out, _ = _reference_rpa(
+                    np.asarray(q),
+                    np.asarray(k),
+                    np.asarray(v),
+                    clean_cache,
+                    np.asarray(kv_lens),
+                    pages.reshape(-1),
+                    np.asarray(cu_q),
+                    np.asarray(dist),
+                    sm_scale=sm_scale,
+                    k_scale=k_scale,
+                    v_scale=v_scale,
+                )
+                out_f32 = np.asarray(out[:active], np.float32)
+                assert not np.any(np.isnan(out_f32))
+                np.testing.assert_allclose(
+                    out_f32,
+                    np.asarray(ref_out[:active], np.float32),
+                    rtol=2e-2,
+                    atol=2e-2,
+                )
+
 
 class TestBatchedMixedAttention:
     def test_batched_mixed_block_sizes_and_bucket_dispatch(
@@ -6365,3 +9068,261 @@ class TestBatchedMixedAttention:
             rtol=2e-2,
             atol=2e-2,
         )
+
+
+def test_pallas_fp8_qkv_norm_rope_pack_interpret() -> None:
+    from jax.experimental.pallas import tpu as pltpu
+
+    from resin.backend.tpu.kernels.fp8_matmul import sharded_fp8_matmul
+    from resin.backend.tpu.kernels.norm_rope import (
+        _half_swap_perm,
+        _slice_rope_cache_128,
+        pallas_fp8_qkv_norm_rope_pack,
+        pallas_qkv_norm_rope_pack,
+        sharded_fp8_qkv_norm_rope_pack,
+    )
+
+    rng = np.random.default_rng(20261124)
+    k_dim = 5120
+    num_q_heads_total = 64
+    num_kv_heads_total = 8
+    head_dim = 128
+    max_seq = 512
+    eps = 1e-6
+
+    w_qkv = (
+        rng.standard_normal(
+            ((num_q_heads_total + 2 * num_kv_heads_total) * head_dim, k_dim),
+            dtype=np.float32,
+        )
+        * 0.15
+    )
+    w_q = jnp.asarray(w_qkv, dtype=jnp.float8_e4m3fn)
+    w_scale = jnp.asarray(
+        np.abs(
+            rng.standard_normal(
+                ((num_q_heads_total + 2 * num_kv_heads_total) * head_dim,),
+                dtype=np.float32,
+            )
+        )
+        * 0.03
+        + 1e-3
+    )
+    q_norm_w = jnp.asarray(
+        rng.uniform(0.5, 1.5, size=(head_dim,)).astype(np.float32), dtype=jnp.bfloat16
+    )
+    k_norm_w = jnp.asarray(
+        rng.uniform(0.5, 1.5, size=(head_dim,)).astype(np.float32), dtype=jnp.bfloat16
+    )
+    angles = rng.uniform(-1.0, 1.0, size=(max_seq, head_dim // 2)).astype(np.float32)
+    cos_half = np.cos(angles)
+    sin_half = np.sin(angles)
+    cos_full = jnp.asarray(np.concatenate([cos_half, cos_half], axis=-1), jnp.float32)
+    sin_signed = jnp.asarray(
+        np.concatenate([-sin_half, sin_half], axis=-1), jnp.float32
+    )
+    rope_cache = (cos_full, sin_signed)
+
+    # Local interpret check across aligned and unaligned decode buckets for both
+    # TP=2 (group_size == 2 * num_kv_heads) and TP=1 (group_size == num_kv_heads).
+    for local_q_heads, local_kv_heads in ((32, 4), (64, 8)):
+        local_out_dim = (local_q_heads + 2 * local_kv_heads) * head_dim
+        w_q_local = w_q[:local_out_dim]
+        w_s_local = w_scale[:local_out_dim]
+        for batch in (1, 7, 8, 32, 320):
+            x_q = jnp.asarray(
+                rng.standard_normal((batch, k_dim), dtype=np.float32) * 0.5,
+                dtype=jnp.float8_e4m3fn,
+            )
+            x_scale = jnp.asarray(
+                np.abs(rng.standard_normal((1, batch), dtype=np.float32)) * 0.04 + 1e-3,
+                dtype=jnp.float32,
+            )
+            positions = jnp.asarray(
+                rng.integers(0, max_seq, size=(batch,), dtype=np.int32)
+            )
+            q_fused, kv_fused = pallas_fp8_qkv_norm_rope_pack(
+                x_q,
+                x_scale,
+                w_q_local,
+                w_s_local,
+                positions,
+                rope_cache,
+                q_norm_w,
+                k_norm_w,
+                jnp.float8_e4m3fn,
+                num_q_heads=local_q_heads,
+                num_kv_heads=local_kv_heads,
+                eps=eps,
+                interpret=pltpu.InterpretParams(detect_races=True),
+            )
+            from resin.backend.tpu.kernels.fp8_matmul import pallas_fp8_matmul
+
+            qkv_ref = pallas_fp8_matmul(
+                x_q,
+                w_q_local,
+                w_s_local,
+                x_scale=x_scale,
+                out_dtype=jnp.bfloat16,
+                interpret=True,
+            )
+            q_ref, kv_ref = pallas_qkv_norm_rope_pack(
+                qkv_ref,
+                positions,
+                rope_cache,
+                q_norm_w,
+                k_norm_w,
+                jnp.float8_e4m3fn,
+                num_q_heads=local_q_heads,
+                num_kv_heads=local_kv_heads,
+                eps=eps,
+                interpret=True,
+            )
+            np.testing.assert_array_equal(np.asarray(q_fused), np.asarray(q_ref))
+            np.testing.assert_array_equal(np.asarray(kv_fused), np.asarray(kv_ref))
+
+    # Sharded TP=2 check with hoisted cos_sin_pos + perm_128 + non-uniform fallback.
+    devs = jax.devices()
+    if len(devs) >= 2:
+        mesh = jax.sharding.Mesh(np.array(devs[:2]), ("tp",))
+        rep_spec = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+        col_spec = jax.sharding.NamedSharding(
+            mesh, jax.sharding.PartitionSpec("tp", None)
+        )
+        col_1d_spec = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("tp"))
+        w_q_sharded = jax.device_put(w_q, col_spec)
+        w_s_sharded = jax.device_put(w_scale, col_1d_spec)
+        q_norm_rep = jax.device_put(q_norm_w, rep_spec)
+        k_norm_rep = jax.device_put(k_norm_w, rep_spec)
+        rope_rep = (
+            jax.device_put(cos_full, rep_spec),
+            jax.device_put(sin_signed, rep_spec),
+        )
+        for batch in (1, 8, 32, 320):
+            x_q_rep = jax.device_put(
+                jnp.asarray(
+                    rng.standard_normal((batch, k_dim), dtype=np.float32) * 0.5,
+                    dtype=jnp.float8_e4m3fn,
+                ),
+                rep_spec,
+            )
+            x_s_rep = jax.device_put(
+                jnp.asarray(
+                    np.abs(rng.standard_normal((1, batch), dtype=np.float32)) * 0.04
+                    + 1e-3,
+                    dtype=np.float32,
+                ),
+                rep_spec,
+            )
+            pos_rep = jax.device_put(
+                jnp.asarray(rng.integers(0, max_seq, size=(batch,), dtype=np.int32)),
+                rep_spec,
+            )
+            hoisted_cs = _slice_rope_cache_128(pos_rep, rope_rep)
+            hoisted_perm = _half_swap_perm(128, dtype=jnp.bfloat16)
+
+            q_sharded, kv_sharded = sharded_fp8_qkv_norm_rope_pack(
+                x_q_rep,
+                x_s_rep,
+                w_q_sharded,
+                w_s_sharded,
+                pos_rep,
+                rope_rep,
+                q_norm_rep,
+                k_norm_rep,
+                jnp.float8_e4m3fn,
+                mesh=mesh,
+                num_q_heads=num_q_heads_total,
+                num_kv_heads=num_kv_heads_total,
+                eps=eps,
+                cos_sin_pos=hoisted_cs,
+                perm_128=hoisted_perm,
+                interpret=True,
+            )
+            qkv_sharded_ref = sharded_fp8_matmul(
+                x_q_rep,
+                w_q_sharded,
+                w_s_sharded,
+                jax.sharding.PartitionSpec("tp", None),
+                mesh=mesh,
+                x_scale=x_s_rep,
+                out_dtype=jnp.bfloat16,
+                interpret=True,
+            )
+            q_sharded_ref, kv_sharded_ref = jax.shard_map(
+                lambda qkv_l, p_l, c_l, s_l, qw_l, kw_l: pallas_qkv_norm_rope_pack(
+                    qkv_l,
+                    p_l,
+                    (c_l, s_l),
+                    qw_l,
+                    kw_l,
+                    jnp.float8_e4m3fn,
+                    num_q_heads=num_q_heads_total // 2,
+                    num_kv_heads=num_kv_heads_total // 2,
+                    eps=eps,
+                    interpret=True,
+                ),
+                mesh=mesh,
+                in_specs=(
+                    jax.sharding.PartitionSpec(None, "tp"),
+                    jax.sharding.PartitionSpec(),
+                    jax.sharding.PartitionSpec(),
+                    jax.sharding.PartitionSpec(),
+                    jax.sharding.PartitionSpec(),
+                    jax.sharding.PartitionSpec(),
+                ),
+                out_specs=(
+                    jax.sharding.PartitionSpec("tp", None, None, None, None),
+                    jax.sharding.PartitionSpec(None, "tp", None, None),
+                ),
+                check_vma=False,
+            )(
+                qkv_sharded_ref,
+                pos_rep,
+                rope_rep[0],
+                rope_rep[1],
+                q_norm_rep,
+                k_norm_rep,
+            )
+            np.testing.assert_array_equal(
+                np.asarray(q_sharded), np.asarray(q_sharded_ref)
+            )
+            np.testing.assert_array_equal(
+                np.asarray(kv_sharded), np.asarray(kv_sharded_ref)
+            )
+
+        # Fallback path when group_size is not equal to local_kv_heads or 2*local_kv_heads
+        # (e.g. num_q_heads_total=16, num_kv_heads_total=4 on tp=2 -> local_q=8, local_kv=2, group_size=4 == 2*local_kv;
+        #  for non-matching ratio use num_q_heads_total=24, num_kv_heads_total=4 on tp=2 -> local_q=12, local_kv=2, group_size=6).
+        w_fb = jax.device_put(w_q[: (24 + 2 * 4) * head_dim], col_spec)
+        w_s_fb = jax.device_put(w_scale[: (24 + 2 * 4) * head_dim], col_1d_spec)
+        x_q_fb = jax.device_put(
+            jnp.asarray(
+                rng.standard_normal((8, k_dim), dtype=np.float32) * 0.5,
+                dtype=jnp.float8_e4m3fn,
+            ),
+            rep_spec,
+        )
+        x_s_fb = jax.device_put(
+            jnp.asarray(np.ones((1, 8), dtype=np.float32) * 0.02),
+            rep_spec,
+        )
+        pos_fb = jax.device_put(jnp.arange(8, dtype=jnp.int32), rep_spec)
+        q_fb, kv_fb = sharded_fp8_qkv_norm_rope_pack(
+            x_q_fb,
+            x_s_fb,
+            w_fb,
+            w_s_fb,
+            pos_fb,
+            rope_rep,
+            q_norm_rep,
+            k_norm_rep,
+            jnp.float8_e4m3fn,
+            mesh=mesh,
+            num_q_heads=24,
+            num_kv_heads=4,
+            eps=eps,
+            interpret=True,
+        )
+        assert q_fb.shape == (4, 8, 3, 2, 128)
+        assert kv_fb.shape == (8, 2, 4, 128)

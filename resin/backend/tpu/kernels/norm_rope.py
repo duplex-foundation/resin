@@ -27,13 +27,24 @@ import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
+from jax.sharding import Mesh
+from jax.sharding import PartitionSpec as P
 
 from resin.backend.tpu.kernels._rpa_v3_pallas import (
     align_to,
     get_dtype_packing,
     get_tpu_version,
 )
-from resin.backend.tpu.kernels.fp8_matmul import quantize_fp8_act, safe_fp8_scale
+from resin.backend.tpu.kernels.fp8_matmul import (
+    _DEVICE_VMEM_LIMIT,
+    MatmulBackend,
+    _row_scale_vmem_bytes,
+    _validate_matmul_shapes,
+    quantize_fp8_act,
+    safe_fp8_scale,
+    sharded_fp8_matmul,
+)
+from resin.backend.tpu.mesh import TP_AXIS
 
 
 def rms_norm(
@@ -72,9 +83,8 @@ def _rms_norm_fp8_pallas_kernel(
 ) -> None:
     x_f32 = x_ref[...].astype(jnp.float32)
     var = jnp.mean(jnp.square(x_f32), axis=-1, keepdims=True)
-    normed = (x_f32 * jax.lax.rsqrt(var + eps) * w_ref[...].astype(jnp.float32)).astype(
-        x_ref.dtype
-    )
+    w_f32 = w_ref[...].astype(jnp.float32)[None, :]
+    normed = (x_f32 * jax.lax.rsqrt(var + eps) * w_f32).astype(x_ref.dtype)
     normed_f32 = normed.astype(jnp.float32)
     absmax = jnp.max(jnp.abs(normed_f32), axis=-1, keepdims=True)
     scale = safe_fp8_scale(absmax, bound)
@@ -99,9 +109,38 @@ def _fused_add_rms_norm_fp8_pallas_kernel(
     next_res_ref[...] = next_res
     x_f32 = next_res.astype(jnp.float32)
     var = jnp.mean(jnp.square(x_f32), axis=-1, keepdims=True)
-    normed = (x_f32 * jax.lax.rsqrt(var + eps) * w_ref[...].astype(jnp.float32)).astype(
-        x_ref.dtype
+    w_f32 = w_ref[...].astype(jnp.float32)[None, :]
+    normed = (x_f32 * jax.lax.rsqrt(var + eps) * w_f32).astype(x_ref.dtype)
+    normed_f32 = normed.astype(jnp.float32)
+    absmax = jnp.max(jnp.abs(normed_f32), axis=-1, keepdims=True)
+    scale = safe_fp8_scale(absmax, bound)
+    x_q_ref[...] = jnp.clip(normed_f32 / scale, -bound, bound).astype(x_q_ref.dtype)
+    scale_t_ref[...] = jnp.transpose(scale)
+
+
+def _fused_add2_rms_norm_fp8_pallas_kernel(
+    x_a_ref,
+    x_b_ref,
+    res_ref,
+    w_ref,
+    x_q_ref,
+    scale_t_ref,
+    next_res_ref,
+    *,
+    eps: float,
+    bound: float,
+) -> None:
+    rs_bf16 = (
+        x_a_ref[...].astype(jnp.float32) + x_b_ref[...].astype(jnp.float32)
+    ).astype(x_a_ref.dtype)
+    next_res = (rs_bf16.astype(jnp.float32) + res_ref[...].astype(jnp.float32)).astype(
+        x_a_ref.dtype
     )
+    next_res_ref[...] = next_res
+    x_f32 = next_res.astype(jnp.float32)
+    var = jnp.mean(jnp.square(x_f32), axis=-1, keepdims=True)
+    w_f32 = w_ref[...].astype(jnp.float32)[None, :]
+    normed = (x_f32 * jax.lax.rsqrt(var + eps) * w_f32).astype(x_a_ref.dtype)
     normed_f32 = normed.astype(jnp.float32)
     absmax = jnp.max(jnp.abs(normed_f32), axis=-1, keepdims=True)
     scale = safe_fp8_scale(absmax, bound)
@@ -118,6 +157,37 @@ def _pallas_vmem_limit_bytes(*, interpret: bool, need_48m: bool = False) -> int 
     return 32 * 1024 * 1024 if tpu_ver >= 6 else None
 
 
+def _validate_norm_pair_args(
+    x: jax.Array,
+    residual: jax.Array | None,
+    extra_x: jax.Array | None,
+    x_pair_index: int | None,
+) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    k_dim = x.shape[-1]
+    if extra_x is not None and residual is None:
+        raise ValueError("extra_x requires residual is not None")
+    if x_pair_index is not None:
+        if x_pair_index not in (0, 1):
+            raise ValueError(f"Expected x_pair_index in (0, 1), got {x_pair_index}")
+        if x.ndim < 3 or x.shape[0] != 2:
+            raise ValueError(
+                f"Expected x with leading pair axis 2 when x_pair_index is set, got {x.shape=}"
+            )
+        leading = x.shape[1:-1]
+    else:
+        leading = x.shape[:-1]
+    expected_shape = (*leading, k_dim)
+    if residual is not None and residual.shape != expected_shape:
+        raise ValueError(
+            f"Expected residual shape {expected_shape}, got {residual.shape}"
+        )
+    if extra_x is not None and extra_x.shape != expected_shape:
+        raise ValueError(
+            f"Expected extra_x shape {expected_shape}, got {extra_x.shape}"
+        )
+    return leading, expected_shape
+
+
 @overload
 def pallas_rms_norm_fp8_quant(
     x: jax.Array,
@@ -125,9 +195,11 @@ def pallas_rms_norm_fp8_quant(
     eps: float = 1e-6,
     *,
     residual: None = None,
+    extra_x: None = None,
+    x_pair_index: int | None = None,
     dtype: Any = jnp.float8_e4m3fn,
     transposed_scale: bool = False,
-    interpret: bool = False,
+    interpret: bool | pltpu.InterpretParams = False,
 ) -> tuple[jax.Array, jax.Array]: ...
 
 
@@ -138,9 +210,11 @@ def pallas_rms_norm_fp8_quant(
     eps: float = 1e-6,
     *,
     residual: jax.Array,
+    extra_x: jax.Array | None = None,
+    x_pair_index: int | None = None,
     dtype: Any = jnp.float8_e4m3fn,
     transposed_scale: bool = False,
-    interpret: bool = False,
+    interpret: bool | pltpu.InterpretParams = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]: ...
 
 
@@ -150,24 +224,37 @@ def pallas_rms_norm_fp8_quant(
     eps: float = 1e-6,
     *,
     residual: jax.Array | None = None,
+    extra_x: jax.Array | None = None,
+    x_pair_index: int | None = None,
     dtype: Any = jnp.float8_e4m3fn,
     transposed_scale: bool = False,
-    interpret: bool = False,
+    interpret: bool | pltpu.InterpretParams = False,
 ) -> tuple[jax.Array, jax.Array] | tuple[jax.Array, jax.Array, jax.Array]:
     """Single-pass Pallas VMEM kernel fusing optional residual add, RMSNorm, and FP8 quant."""
     target = jnp.dtype(dtype)
     bound = float(jnp.finfo(target).max)
-    leading = x.shape[:-1]
     k_dim = x.shape[-1]
     if k_dim % 128 != 0:
         raise ValueError(f"Pallas RMSNorm+FP8 requires K divisible by 128, got {k_dim}")
-    if residual is not None and residual.shape != x.shape:
-        raise ValueError(f"Expected residual shape {x.shape}, got {residual.shape}")
+    leading, _ = _validate_norm_pair_args(x, residual, extra_x, x_pair_index)
+    is_interpret = bool(interpret)
+    interpret_arg: bool | pltpu.InterpretParams = (
+        interpret
+        if isinstance(interpret, pltpu.InterpretParams)
+        else (pltpu.InterpretParams() if interpret else False)
+    )
 
-    x_2d = x if x.ndim == 2 else x.reshape(-1, k_dim)
-    orig_batch = x_2d.shape[0]
+    if x_pair_index is not None:
+        x_arg = x if x.ndim == 3 else x.reshape(2, -1, k_dim)
+        orig_batch = x_arg.shape[1]
+    else:
+        x_arg = x if x.ndim == 2 else x.reshape(-1, k_dim)
+        orig_batch = x_arg.shape[0]
+
     if residual is not None:
-        max_block = 128 if k_dim > 8192 else (256 if k_dim >= 4096 else 512)
+        hi_thresh = 6144 if extra_x is not None else 8192
+        mid_thresh = 2048 if extra_x is not None else 4096
+        max_block = 128 if k_dim > hi_thresh else (256 if k_dim >= mid_thresh else 512)
     else:
         max_block = 512 if k_dim <= 8192 else 256
     single_tile_cap = 320 if k_dim <= 6144 else min(256, max_block)
@@ -178,16 +265,33 @@ def pallas_rms_norm_fp8_quant(
     )
     padded_batch = align_to(orig_batch, batch_block)
     if orig_batch < padded_batch:
-        x_2d = jnp.pad(x_2d, ((0, padded_batch - orig_batch), (0, 0)))
+        pad_spec = (
+            ((0, 0), (0, padded_batch - orig_batch), (0, 0))
+            if x_pair_index is not None
+            else ((0, padded_batch - orig_batch), (0, 0))
+        )
+        x_arg = jnp.pad(x_arg, pad_spec)
 
-    w_2d = (
-        jnp.ones((1, k_dim), dtype=jnp.float32)
-        if weight is None
-        else weight.reshape(1, k_dim)
-    )
+    if weight is None:
+        w_1d = jnp.ones((k_dim,), dtype=jnp.float32)
+    elif weight.shape == (k_dim,):
+        w_1d = weight
+    elif weight.size == k_dim:
+        w_1d = weight.reshape(k_dim)
+    else:
+        raise ValueError(f"Expected weight with {k_dim} elements, got {weight.shape=}")
     n_batch = padded_batch // batch_block
     b_idx = (lambda _b: 0) if n_batch == 1 else (lambda b: b)
-    vmem_limit_bytes = _pallas_vmem_limit_bytes(interpret=interpret)
+    vmem_limit_bytes = _pallas_vmem_limit_bytes(interpret=is_interpret)
+    out_is_2d = len(leading) == 1
+    x_in_spec = (
+        pl.BlockSpec(
+            (None, batch_block, k_dim),
+            lambda b, _idx=x_pair_index: (_idx, b_idx(b), 0),
+        )
+        if x_pair_index is not None
+        else pl.BlockSpec((batch_block, k_dim), lambda b: (b_idx(b), 0))
+    )
 
     if residual is None:
         kernel = pl.pallas_call(
@@ -195,8 +299,8 @@ def pallas_rms_norm_fp8_quant(
             grid_spec=pltpu.PrefetchScalarGridSpec(
                 num_scalar_prefetch=0,
                 in_specs=[
-                    pl.BlockSpec((batch_block, k_dim), lambda b: (b_idx(b), 0)),
-                    pl.BlockSpec((1, k_dim), lambda _b: (0, 0)),
+                    x_in_spec,
+                    pl.BlockSpec((k_dim,), lambda _b: (0,)),
                 ],
                 out_specs=[
                     pl.BlockSpec((batch_block, k_dim), lambda b: (b_idx(b), 0)),
@@ -212,16 +316,16 @@ def pallas_rms_norm_fp8_quant(
                 dimension_semantics=("parallel",),
                 vmem_limit_bytes=vmem_limit_bytes,
             ),
-            interpret=pltpu.InterpretParams() if interpret else False,
+            interpret=interpret_arg,
             name=f"rms_norm_fp8_quant_{batch_block}_{k_dim}",
         )
-        x_q, scale_t = kernel(x_2d, w_2d)
+        x_q, scale_t = kernel(x_arg, w_1d)
         if orig_batch < padded_batch:
             x_q = x_q[:orig_batch]
             scale_t = scale_t[:, :orig_batch]
         scale_out = scale_t if transposed_scale else scale_t.reshape(*leading, 1)
         return (
-            x_q if x.ndim == 2 else x_q.reshape(*leading, k_dim),
+            x_q if out_is_2d else x_q.reshape(*leading, k_dim),
             scale_out,
         )
 
@@ -231,19 +335,33 @@ def pallas_rms_norm_fp8_quant(
     if orig_batch < padded_batch:
         res_2d = jnp.pad(res_2d, ((0, padded_batch - orig_batch), (0, 0)))
 
+    res_spec = pl.BlockSpec((batch_block, k_dim), lambda b: (b_idx(b), 0))
+    w_spec = pl.BlockSpec((k_dim,), lambda _b: (0,))
+    if extra_x is not None:
+        extra_2d = extra_x.astype(x.dtype)
+        if extra_2d.ndim != 2:
+            extra_2d = extra_2d.reshape(-1, k_dim)
+        if orig_batch < padded_batch:
+            extra_2d = jnp.pad(extra_2d, ((0, padded_batch - orig_batch), (0, 0)))
+        body_fn = _fused_add2_rms_norm_fp8_pallas_kernel
+        in_specs = [x_in_spec, res_spec, res_spec, w_spec]
+        call_args: tuple[jax.Array, ...] = (x_arg, extra_2d, res_2d, w_1d)
+        kernel_tag = "fused_add2_rms_norm_fp8_quant"
+    else:
+        body_fn = _fused_add_rms_norm_fp8_pallas_kernel
+        in_specs = [x_in_spec, res_spec, w_spec]
+        call_args = (x_arg, res_2d, w_1d)
+        kernel_tag = "fused_add_rms_norm_fp8_quant"
+
     fused_kernel = pl.pallas_call(
-        functools.partial(_fused_add_rms_norm_fp8_pallas_kernel, eps=eps, bound=bound),
+        functools.partial(body_fn, eps=eps, bound=bound),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=0,
-            in_specs=[
-                pl.BlockSpec((batch_block, k_dim), lambda b: (b_idx(b), 0)),
-                pl.BlockSpec((batch_block, k_dim), lambda b: (b_idx(b), 0)),
-                pl.BlockSpec((1, k_dim), lambda _b: (0, 0)),
-            ],
+            in_specs=in_specs,
             out_specs=[
-                pl.BlockSpec((batch_block, k_dim), lambda b: (b_idx(b), 0)),
+                res_spec,
                 pl.BlockSpec((1, batch_block), lambda b: (0, b_idx(b))),
-                pl.BlockSpec((batch_block, k_dim), lambda b: (b_idx(b), 0)),
+                res_spec,
             ],
             grid=(n_batch,),
         ),
@@ -256,19 +374,19 @@ def pallas_rms_norm_fp8_quant(
             dimension_semantics=("parallel",),
             vmem_limit_bytes=vmem_limit_bytes,
         ),
-        interpret=pltpu.InterpretParams() if interpret else False,
-        name=f"fused_add_rms_norm_fp8_quant_{batch_block}_{k_dim}",
+        interpret=interpret_arg,
+        name=f"{kernel_tag}_{batch_block}_{k_dim}",
     )
-    x_q, scale_t, next_res = fused_kernel(x_2d, res_2d, w_2d)
+    x_q, scale_t, next_res = fused_kernel(*call_args)
     if orig_batch < padded_batch:
         x_q = x_q[:orig_batch]
         scale_t = scale_t[:, :orig_batch]
         next_res = next_res[:orig_batch]
     scale_out = scale_t if transposed_scale else scale_t.reshape(*leading, 1)
     return (
-        x_q if x.ndim == 2 else x_q.reshape(*leading, k_dim),
+        x_q if out_is_2d else x_q.reshape(*leading, k_dim),
         scale_out,
-        next_res if x.ndim == 2 else next_res.reshape(*leading, k_dim),
+        next_res if out_is_2d else next_res.reshape(*leading, k_dim),
     )
 
 
@@ -303,22 +421,35 @@ def fused_add_rms_norm_fp8_quant(
     weight: jax.Array | None = None,
     eps: float = 1e-6,
     *,
+    extra_x: jax.Array | None = None,
+    x_pair_index: int | None = None,
     dtype: Any = jnp.float8_e4m3fn,
     transposed_scale: bool = False,
-    interpret: bool = False,
+    interpret: bool | pltpu.InterpretParams = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Fuse residual add, RMSNorm, and dynamic per-token FP8 quantization."""
-    if x.shape[-1] % 128 == 0 and (interpret or get_tpu_version() >= 6):
+    _validate_norm_pair_args(x, residual, extra_x, x_pair_index)
+    if x.shape[-1] % 128 == 0 and (bool(interpret) or get_tpu_version() >= 6):
         return pallas_rms_norm_fp8_quant(
             x,
             weight=weight,
             eps=eps,
             residual=residual,
+            extra_x=extra_x,
+            x_pair_index=x_pair_index,
             dtype=dtype,
             transposed_scale=transposed_scale,
             interpret=interpret,
         )
-    normed, next_res = fused_add_rms_norm(x, residual, weight=weight, eps=eps)
+    x_slice = x[x_pair_index] if x_pair_index is not None else x
+    x_eff = (
+        (x_slice.astype(jnp.float32) + extra_x.astype(jnp.float32)).astype(
+            x_slice.dtype
+        )
+        if extra_x is not None
+        else x_slice
+    )
+    normed, next_res = fused_add_rms_norm(x_eff, residual, weight=weight, eps=eps)
     x_q, x_scale = quantize_fp8_act(normed, dtype=dtype)
     if transposed_scale:
         x_scale = jnp.transpose(x_scale.reshape(-1, 1))
@@ -475,79 +606,59 @@ def _norm_and_rope_group_128(
     return [roped[idx * bsz : (idx + 1) * bsz] for idx in range(count)]
 
 
-def _process_and_store_qk_kv(
-    q_tile: jax.Array,
+def _store_q_group(
+    q_group_rot: list[jax.Array],
+    q_out_ref: Any,
+    *,
+    head_idx: int,
+    bsz: int,
+    group_size: int,
+    padded_group: int,
+    pairs_per_kv: int,
+    zero_q: jax.Array,
+    pack_mode: Literal["bitcast_u32", "reshape"],
+) -> None:
+    if pack_mode == "reshape":
+        padded_list = [
+            q_group_rot[g] if g < group_size else zero_q for g in range(padded_group)
+        ]
+        q_out_ref[head_idx] = jnp.stack(padded_list, axis=1).reshape(
+            bsz, pairs_per_kv, 2, 128
+        )
+        return
+    q_u32_ref = q_out_ref.bitcast(jnp.uint32)
+    head_u32_ref = q_u32_ref.at[head_idx].reshape(bsz * pairs_per_kv, 128)
+    for p in range(pairs_per_kv):
+        g0, g1 = 2 * p, 2 * p + 1
+        q_even = q_group_rot[g0] if g0 < group_size else zero_q
+        q_odd = q_group_rot[g1] if g1 < group_size else zero_q
+        u_even = pltpu.bitcast(q_even.astype(jnp.float32), jnp.uint32) >> jnp.uint32(16)
+        u_odd = pltpu.bitcast(q_odd.astype(jnp.float32), jnp.uint32)
+        head_u32_ref[pl.ds(p, bsz, pairs_per_kv)] = u_even | u_odd
+
+
+def _process_and_store_kv_tiles(
     k_tile: jax.Array,
     v_tile: jax.Array,
     cos_b: jax.Array,
     sin_b: jax.Array,
-    q_norm_w_ref,
-    k_norm_w_ref,
+    kw_f32: jax.Array,
     perm: jax.Array,
-    q_out_ref,
-    kv_out_ref,
+    kv_out_ref: Any,
     *,
-    num_q_heads: int,
     num_kv_heads: int,
+    group_size: int,
+    q_cos_rep: jax.Array,
+    q_sin_rep: jax.Array,
     kv_dtype: jnp.dtype,
     k_scale: float | None,
     v_scale: float | None,
     eps: float,
     pack_mode: Literal["bitcast_u32", "reshape"],
 ) -> None:
-    bsz = q_tile.shape[0]
-    q_dtype = q_tile.dtype
-    group_size = num_q_heads // num_kv_heads
-    padded_group = align_to(group_size, 2)
-    pairs_per_kv = padded_group // 2
+    bsz = k_tile.shape[0]
     kv_packing = get_dtype_packing(kv_dtype)
     kv_rows = align_to(2 * num_kv_heads, kv_packing) // kv_packing
-
-    qw_f32 = q_norm_w_ref[...].astype(jnp.float32)
-    kw_f32 = k_norm_w_ref[...].astype(jnp.float32)
-    zero_q = jnp.zeros((bsz, 128), dtype=q_dtype)
-    q_cos_rep = jnp.tile(cos_b, (group_size, 1))
-    q_sin_rep = jnp.tile(sin_b, (group_size, 1))
-
-    if pack_mode == "reshape":
-        kv_groups = []
-        for h in range(num_kv_heads):
-            q_group_in = [
-                q_tile[:, (h * group_size + g) * 128 : (h * group_size + g + 1) * 128]
-                for g in range(group_size)
-            ]
-            q_group_rot = _norm_and_rope_group_128(
-                q_group_in, qw_f32, q_cos_rep, q_sin_rep, perm, eps
-            )
-            padded_list = [
-                q_group_rot[g] if g < group_size else zero_q
-                for g in range(padded_group)
-            ]
-            kv_groups.append(
-                jnp.stack(padded_list, axis=1).reshape(bsz, pairs_per_kv, 2, 128)
-            )
-        q_out_ref[...] = jnp.stack(kv_groups, axis=0)
-    else:
-        q_u32_ref = q_out_ref.bitcast(jnp.uint32)
-        for h in range(num_kv_heads):
-            q_group_in = [
-                q_tile[:, (h * group_size + g) * 128 : (h * group_size + g + 1) * 128]
-                for g in range(group_size)
-            ]
-            q_group_rot = _norm_and_rope_group_128(
-                q_group_in, qw_f32, q_cos_rep, q_sin_rep, perm, eps
-            )
-            head_u32_ref = q_u32_ref.at[h].reshape(bsz * pairs_per_kv, 128)
-            for p in range(pairs_per_kv):
-                g0, g1 = 2 * p, 2 * p + 1
-                q_even = q_group_rot[g0] if g0 < group_size else zero_q
-                q_odd = q_group_rot[g1] if g1 < group_size else zero_q
-                u_even = pltpu.bitcast(
-                    q_even.astype(jnp.float32), jnp.uint32
-                ) >> jnp.uint32(16)
-                u_odd = pltpu.bitcast(q_odd.astype(jnp.float32), jnp.uint32)
-                head_u32_ref[pl.ds(p, bsz, pairs_per_kv)] = u_even | u_odd
-
     k_heads_in = [k_tile[:, h * 128 : (h + 1) * 128] for h in range(num_kv_heads)]
     v_heads_in = [v_tile[:, h * 128 : (h + 1) * 128] for h in range(num_kv_heads)]
     k_cos_rep = (
@@ -603,6 +714,78 @@ def _process_and_store_qk_kv(
         else:
             raise ValueError(f"Unsupported kv_packing={kv_packing}")
         kv_u32_ref[pl.ds(r, bsz, kv_rows)] = row_u32
+
+
+def _process_and_store_qk_kv(
+    q_tile: jax.Array,
+    k_tile: jax.Array,
+    v_tile: jax.Array,
+    cos_b: jax.Array,
+    sin_b: jax.Array,
+    q_norm_w_ref,
+    k_norm_w_ref,
+    perm: jax.Array,
+    q_out_ref,
+    kv_out_ref,
+    *,
+    num_q_heads: int,
+    num_kv_heads: int,
+    kv_dtype: jnp.dtype,
+    k_scale: float | None,
+    v_scale: float | None,
+    eps: float,
+    pack_mode: Literal["bitcast_u32", "reshape"],
+) -> None:
+    bsz = q_tile.shape[0]
+    q_dtype = q_tile.dtype
+    group_size = num_q_heads // num_kv_heads
+    padded_group = align_to(group_size, 2)
+    pairs_per_kv = padded_group // 2
+
+    qw_f32 = q_norm_w_ref[...].astype(jnp.float32)[None, :]
+    kw_f32 = k_norm_w_ref[...].astype(jnp.float32)[None, :]
+    zero_q = jnp.zeros((bsz, 128), dtype=q_dtype)
+    q_cos_rep = jnp.tile(cos_b, (group_size, 1))
+    q_sin_rep = jnp.tile(sin_b, (group_size, 1))
+
+    for h in range(num_kv_heads):
+        q_group_in = [
+            q_tile[:, (h * group_size + g) * 128 : (h * group_size + g + 1) * 128]
+            for g in range(group_size)
+        ]
+        q_group_rot = _norm_and_rope_group_128(
+            q_group_in, qw_f32, q_cos_rep, q_sin_rep, perm, eps
+        )
+        _store_q_group(
+            q_group_rot,
+            q_out_ref,
+            head_idx=h,
+            bsz=bsz,
+            group_size=group_size,
+            padded_group=padded_group,
+            pairs_per_kv=pairs_per_kv,
+            zero_q=zero_q,
+            pack_mode=pack_mode,
+        )
+
+    _process_and_store_kv_tiles(
+        k_tile,
+        v_tile,
+        cos_b,
+        sin_b,
+        kw_f32,
+        perm,
+        kv_out_ref,
+        num_kv_heads=num_kv_heads,
+        group_size=group_size,
+        q_cos_rep=q_cos_rep,
+        q_sin_rep=q_sin_rep,
+        kv_dtype=kv_dtype,
+        k_scale=k_scale,
+        v_scale=v_scale,
+        eps=eps,
+        pack_mode=pack_mode,
+    )
 
 
 def _qk_norm_rope_pack_pallas_kernel(
@@ -662,36 +845,10 @@ def _qkv_norm_rope_pack_pallas_kernel(
     )
 
 
-def _run_qk_pack_pallas(
-    tensor_inputs: tuple[jax.Array, ...],
-    *,
-    orig_t: int,
-    num_q_heads: int,
-    num_kv_heads: int,
-    positions: jax.Array,
+def _slice_rope_cache_128(
+    positions: Any,
     cos_sin_cache: tuple[jax.Array, jax.Array],
-    q_norm_w: jax.Array,
-    k_norm_w: jax.Array,
-    kv_dtype: Any,
-    k_scale: float | None,
-    v_scale: float | None,
-    eps: float,
-    pack_mode: Literal["auto", "bitcast_u32", "reshape"],
-    interpret: bool,
-    kernel_fn,
-    scope_prefix: str,
 ) -> tuple[jax.Array, jax.Array]:
-    if num_q_heads <= 0 or num_kv_heads <= 0 or num_q_heads % num_kv_heads != 0:
-        raise ValueError(f"Invalid head counts: {num_q_heads=}, {num_kv_heads=}")
-    if positions.shape != (orig_t,):
-        raise ValueError(
-            f"Expected positions shape ({orig_t},), got {positions.shape=}"
-        )
-    if q_norm_w.shape != (128,) or k_norm_w.shape != (128,):
-        raise ValueError(
-            f"Expected (128,) norm weights, got {q_norm_w.shape=}, {k_norm_w.shape=}"
-        )
-
     cos_full, sin_signed = cos_sin_cache
     if cos_full.shape[-1] == 64 and sin_signed.shape[-1] == 64:
         cos_full = jnp.concatenate([cos_full, cos_full], axis=-1)
@@ -700,9 +857,58 @@ def _run_qk_pack_pallas(
         raise ValueError(
             f"Expected 128-wide RoPE cache, got {cos_full.shape=}, {sin_signed.shape=}"
         )
+    return (
+        cos_full[positions].astype(jnp.float32),
+        sin_signed[positions].astype(jnp.float32),
+    )
 
-    cos_pos = cos_full[positions].astype(jnp.float32)
-    sin_pos = sin_signed[positions].astype(jnp.float32)
+
+def _run_qk_pack_pallas(
+    tensor_inputs: tuple[jax.Array, ...],
+    *,
+    orig_t: int,
+    num_q_heads: int,
+    num_kv_heads: int,
+    positions: Any,
+    cos_sin_cache: tuple[jax.Array, jax.Array] | None,
+    q_norm_w: jax.Array,
+    k_norm_w: jax.Array,
+    kv_dtype: Any,
+    k_scale: float | None,
+    v_scale: float | None,
+    eps: float,
+    cos_sin_pos: tuple[jax.Array, jax.Array] | None = None,
+    perm_128: jax.Array | None = None,
+    pack_mode: Literal["auto", "bitcast_u32", "reshape"],
+    interpret: bool,
+    kernel_fn,
+    scope_prefix: str,
+) -> tuple[jax.Array, jax.Array]:
+    if num_q_heads <= 0 or num_kv_heads <= 0 or num_q_heads % num_kv_heads != 0:
+        raise ValueError(f"Invalid head counts: {num_q_heads=}, {num_kv_heads=}")
+    if q_norm_w.shape != (128,) or k_norm_w.shape != (128,):
+        raise ValueError(
+            f"Expected (128,) norm weights, got {q_norm_w.shape=}, {k_norm_w.shape=}"
+        )
+
+    if cos_sin_pos is not None:
+        cos_pos, sin_pos = cos_sin_pos
+        if cos_pos.shape != (orig_t, 128) or sin_pos.shape != (orig_t, 128):
+            raise ValueError(
+                f"Expected cos_sin_pos shapes ({orig_t}, 128), got {cos_pos.shape=}, {sin_pos.shape=}"
+            )
+        cos_pos = cos_pos.astype(jnp.float32)
+        sin_pos = sin_pos.astype(jnp.float32)
+    else:
+        if positions is None or cos_sin_cache is None:
+            raise ValueError(
+                "positions and cos_sin_cache are required when cos_sin_pos is None"
+            )
+        if positions.shape != (orig_t,):
+            raise ValueError(
+                f"Expected positions shape ({orig_t},), got {positions.shape=}"
+            )
+        cos_pos, sin_pos = _slice_rope_cache_128(positions, cos_sin_cache)
 
     batch_block = _select_qk_token_block(
         orig_t,
@@ -730,7 +936,9 @@ def _run_qk_pack_pallas(
         if pack_mode == "auto"
         else pack_mode
     )
-    perm_128 = _half_swap_perm(128, dtype=jnp.bfloat16)
+    eff_perm = (
+        _half_swap_perm(128, dtype=jnp.bfloat16) if perm_128 is None else perm_128
+    )
     n_grid = padded_t // batch_block
     b_idx = (lambda _b: 0) if n_grid == 1 else (lambda b: b)
     vmem_limit_bytes = _pallas_vmem_limit_bytes(
@@ -763,8 +971,8 @@ def _run_qk_pack_pallas(
                 ),
                 pl.BlockSpec((batch_block, 128), lambda b: (b_idx(b), 0)),
                 pl.BlockSpec((batch_block, 128), lambda b: (b_idx(b), 0)),
-                pl.BlockSpec((1, 128), lambda _b: (0, 0)),
-                pl.BlockSpec((1, 128), lambda _b: (0, 0)),
+                pl.BlockSpec((128,), lambda _b: (0,)),
+                pl.BlockSpec((128,), lambda _b: (0,)),
                 pl.BlockSpec((128, 128), lambda _b: (0, 0)),
             ],
             out_specs=[
@@ -797,9 +1005,9 @@ def _run_qk_pack_pallas(
         *tensor_inputs,
         cos_pos,
         sin_pos,
-        q_norm_w.reshape(1, 128),
-        k_norm_w.reshape(1, 128),
-        perm_128,
+        q_norm_w,
+        k_norm_w,
+        eff_perm,
     )
     if orig_t < padded_t:
         q_packed = q_packed[:, :orig_t]
@@ -858,8 +1066,8 @@ def pallas_qk_norm_rope_pack(
 
 def pallas_qkv_norm_rope_pack(
     qkv: jax.Array,
-    positions: jax.Array,
-    cos_sin_cache: tuple[jax.Array, jax.Array],
+    positions: Any,
+    cos_sin_cache: tuple[jax.Array, jax.Array] | None,
     q_norm_w: jax.Array,
     k_norm_w: jax.Array,
     kv_dtype: Any,
@@ -869,6 +1077,8 @@ def pallas_qkv_norm_rope_pack(
     k_scale: float | None = None,
     v_scale: float | None = None,
     eps: float = 1e-6,
+    cos_sin_pos: tuple[jax.Array, jax.Array] | None = None,
+    perm_128: jax.Array | None = None,
     pack_mode: Literal["auto", "bitcast_u32", "reshape"] = "auto",
     interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
@@ -895,11 +1105,552 @@ def pallas_qkv_norm_rope_pack(
         k_scale=k_scale,
         v_scale=v_scale,
         eps=eps,
+        cos_sin_pos=cos_sin_pos,
+        perm_128=perm_128,
         pack_mode=pack_mode,
         interpret=interpret,
         kernel_fn=_qkv_norm_rope_pack_pallas_kernel,
         scope_prefix="qkv_norm_rope_pack",
     )
+
+
+def _fp8_qkv_norm_rope_pack_kernel(
+    x_q_ref: Any,
+    w_qkv_hbm: Any,
+    ws_2d_hbm: Any,
+    x_scale_ref: Any,
+    cos_ref: Any,
+    sin_ref: Any,
+    q_norm_w_ref: Any,
+    k_norm_w_ref: Any,
+    perm_ref: Any,
+    q_out_ref: Any,
+    kv_out_ref: Any,
+    w_buf: Any,
+    ws_buf: Any,
+    k_scratch: Any,
+    w_sems: Any,
+    ws_sems: Any,
+    *,
+    num_q_heads: int,
+    num_kv_heads: int,
+    out_block: int,
+    n_out: int,
+    n_w_slots: int,
+    split_kv_tiles: bool,
+    kv_dtype: jnp.dtype,
+    k_scale: float | None,
+    v_scale: float | None,
+    eps: float,
+    pack_mode: Literal["bitcast_u32", "reshape"],
+) -> None:
+    bsz = x_q_ref.shape[0]
+    group_size = num_q_heads // num_kv_heads
+    padded_group = align_to(group_size, 2)
+    pairs_per_kv = padded_group // 2
+    xs_col = jnp.transpose(x_scale_ref[...])
+
+    def _start_w_dma(tile_idx: int, slot: int) -> None:
+        sl = pl.ds(tile_idx * out_block, out_block)
+        pltpu.make_async_copy(
+            w_qkv_hbm.at[sl, :],
+            w_buf.at[slot],
+            w_sems.at[slot],
+        ).start()
+        pltpu.make_async_copy(
+            ws_2d_hbm.at[:, sl],
+            ws_buf.at[slot],
+            ws_sems.at[slot],
+        ).start()
+
+    def _wait_and_proj(tile_idx: int, slot: int) -> jax.Array:
+        sl = pl.ds(tile_idx * out_block, out_block)
+        pltpu.make_async_copy(
+            w_qkv_hbm.at[sl, :],
+            w_buf.at[slot],
+            w_sems.at[slot],
+        ).wait()
+        pltpu.make_async_copy(
+            ws_2d_hbm.at[:, sl],
+            ws_buf.at[slot],
+            ws_sems.at[slot],
+        ).wait()
+        acc = jax.lax.dot_general(
+            x_q_ref[...],
+            w_buf[slot],
+            (((1,), (1,)), ((), ())),
+            preferred_element_type=jnp.float32,
+        )
+        res = ((acc * ws_buf[slot]) * xs_col).astype(jnp.bfloat16)
+        next_t = tile_idx + n_w_slots
+        if next_t < n_out:
+            _start_w_dma(next_t, slot)
+        return res
+
+    for s in range(n_w_slots):
+        _start_w_dma(s, s)
+
+    cos_b = cos_ref[...]
+    sin_b = sin_ref[...]
+    qw_f32 = q_norm_w_ref[...].astype(jnp.float32)[None, :]
+    kw_f32 = k_norm_w_ref[...].astype(jnp.float32)[None, :]
+    perm = perm_ref[...]
+    zero_q = jnp.zeros((bsz, 128), dtype=jnp.bfloat16)
+    q_cos_rep = jnp.tile(cos_b, (group_size, 1))
+    q_sin_rep = jnp.tile(sin_b, (group_size, 1))
+
+    for h in range(num_kv_heads):
+        q_tile_bf16 = _wait_and_proj(h, h % n_w_slots)
+        q_group_in = [
+            q_tile_bf16[:, g * 128 : (g + 1) * 128] for g in range(group_size)
+        ]
+        q_group_rot = _norm_and_rope_group_128(
+            q_group_in, qw_f32, q_cos_rep, q_sin_rep, perm, eps
+        )
+        _store_q_group(
+            q_group_rot,
+            q_out_ref,
+            head_idx=h,
+            bsz=bsz,
+            group_size=group_size,
+            padded_group=padded_group,
+            pairs_per_kv=pairs_per_kv,
+            zero_q=zero_q,
+            pack_mode=pack_mode,
+        )
+
+    if split_kv_tiles:
+        k_scratch[...] = _wait_and_proj(num_kv_heads, num_kv_heads % n_w_slots)
+        v_tile = _wait_and_proj(num_kv_heads + 1, (num_kv_heads + 1) % n_w_slots)
+        k_tile = k_scratch[...]
+    else:
+        kv_bf16 = _wait_and_proj(num_kv_heads, num_kv_heads % n_w_slots)
+        kv_half = num_kv_heads * 128
+        k_tile = kv_bf16[:, :kv_half]
+        v_tile = kv_bf16[:, kv_half:]
+
+    _process_and_store_kv_tiles(
+        k_tile,
+        v_tile,
+        cos_b,
+        sin_b,
+        kw_f32,
+        perm,
+        kv_out_ref,
+        num_kv_heads=num_kv_heads,
+        group_size=group_size,
+        q_cos_rep=q_cos_rep,
+        q_sin_rep=q_sin_rep,
+        kv_dtype=kv_dtype,
+        k_scale=k_scale,
+        v_scale=v_scale,
+        eps=eps,
+        pack_mode=pack_mode,
+    )
+
+
+def pallas_fp8_qkv_norm_rope_pack(
+    x_q: jax.Array,
+    x_scale: jax.Array,
+    w_qkv: jax.Array,
+    w_scale: jax.Array,
+    positions: Any,
+    cos_sin_cache: tuple[jax.Array, jax.Array] | None,
+    q_norm_w: jax.Array,
+    k_norm_w: jax.Array,
+    kv_dtype: Any,
+    *,
+    num_q_heads: int,
+    num_kv_heads: int,
+    k_scale: float | None = None,
+    v_scale: float | None = None,
+    eps: float = 1e-6,
+    cos_sin_pos: tuple[jax.Array, jax.Array] | None = None,
+    perm_128: jax.Array | None = None,
+    pack_mode: Literal["auto", "bitcast_u32", "reshape"] = "auto",
+    w_buffer_count: int = 3,
+    interpret: bool | pltpu.InterpretParams = False,
+) -> tuple[jax.Array, jax.Array]:
+    """Single-kernel Pallas W8A8 ``qkv_proj`` + Q/K RMSNorm + RoPE + RPA v3 packing."""
+    _validate_matmul_shapes(x_q.shape[-1], w_qkv, w_scale)
+    if x_q.dtype != w_qkv.dtype:
+        raise ValueError(
+            f"pallas_fp8_qkv_norm_rope_pack expects pre-quantized {w_qkv.dtype} x_q, got {x_q.dtype}"
+        )
+    if num_q_heads <= 0 or num_kv_heads <= 0 or num_q_heads % num_kv_heads != 0:
+        raise ValueError(f"Invalid head counts: {num_q_heads=}, {num_kv_heads=}")
+    group_size = num_q_heads // num_kv_heads
+    if group_size == 2 * num_kv_heads:
+        split_kv_tiles = False
+        n_out = num_kv_heads + 1
+    elif group_size == num_kv_heads:
+        split_kv_tiles = True
+        n_out = num_kv_heads + 2
+    else:
+        raise ValueError(
+            "pallas_fp8_qkv_norm_rope_pack requires group_size in "
+            f"{{num_kv_heads, 2 * num_kv_heads}}, got {group_size=}, {num_kv_heads=}"
+        )
+
+    orig_k = x_q.shape[-1]
+    if orig_k % 128 != 0:
+        raise ValueError(f"Expected K divisible by 128, got {orig_k}")
+    expected_n = (num_q_heads + 2 * num_kv_heads) * 128
+    if w_qkv.shape[0] != expected_n:
+        raise ValueError(f"Expected w_qkv rows {expected_n}, got {w_qkv.shape[0]}")
+    if q_norm_w.shape != (128,) or k_norm_w.shape != (128,):
+        raise ValueError(
+            f"Expected (128,) norm weights, got {q_norm_w.shape=}, {k_norm_w.shape=}"
+        )
+
+    x_2d = x_q if x_q.ndim == 2 else x_q.reshape(-1, orig_k)
+    orig_t = x_2d.shape[0]
+    if orig_t > 320:
+        raise ValueError(
+            f"pallas_fp8_qkv_norm_rope_pack expects orig_t <= 320, got {orig_t}"
+        )
+
+    if x_scale.shape == (1, orig_t) and x_scale.dtype == jnp.float32:
+        x_scale_row = x_scale
+    else:
+        x_scale_row = x_scale.reshape(1, orig_t).astype(jnp.float32)
+
+    if cos_sin_pos is not None:
+        cos_pos, sin_pos = cos_sin_pos
+        if cos_pos.shape != (orig_t, 128) or sin_pos.shape != (orig_t, 128):
+            raise ValueError(
+                f"Expected cos_sin_pos shapes ({orig_t}, 128), got {cos_pos.shape=}, {sin_pos.shape=}"
+            )
+        cos_pos = cos_pos.astype(jnp.float32)
+        sin_pos = sin_pos.astype(jnp.float32)
+    else:
+        if positions is None or cos_sin_cache is None:
+            raise ValueError(
+                "positions and cos_sin_cache are required when cos_sin_pos is None"
+            )
+        if positions.shape != (orig_t,):
+            raise ValueError(
+                f"Expected positions shape ({orig_t},), got {positions.shape=}"
+            )
+        cos_pos, sin_pos = _slice_rope_cache_128(positions, cos_sin_cache)
+
+    batch_block = align_to(max(8, orig_t), 8)
+    padded_t = batch_block
+    if orig_t < padded_t:
+        pad_b = padded_t - orig_t
+        x_2d = jnp.pad(x_2d, ((0, pad_b), (0, 0)))
+        x_scale_row = jnp.pad(x_scale_row, ((0, 0), (0, pad_b)), constant_values=1.0)
+        cos_pos = jnp.pad(cos_pos, ((0, pad_b), (0, 0)))
+        sin_pos = jnp.pad(sin_pos, ((0, pad_b), (0, 0)))
+
+    out_block = group_size * 128
+    n_w_slots = min(max(1, w_buffer_count), n_out)
+    ws_2d = jnp.expand_dims(w_scale.astype(jnp.float32), axis=0)
+
+    target_kv_dtype = jnp.dtype(kv_dtype)
+    if target_kv_dtype.itemsize != 1:
+        k_scale = v_scale = None
+    padded_group = align_to(group_size, 2)
+    pairs_per_kv = padded_group // 2
+    kv_packing = get_dtype_packing(target_kv_dtype)
+    kv_rows = align_to(2 * num_kv_heads, kv_packing) // kv_packing
+
+    is_interpret = bool(interpret)
+    tpu_version = get_tpu_version()
+    resolved_pack: Literal["bitcast_u32", "reshape"] = (
+        ("reshape" if is_interpret else "bitcast_u32")
+        if pack_mode == "auto"
+        else pack_mode
+    )
+    eff_perm = (
+        _half_swap_perm(128, dtype=jnp.bfloat16) if perm_128 is None else perm_128
+    )
+
+    if tpu_version >= 7 and not is_interpret:
+        upper = _DEVICE_VMEM_LIMIT.get(tpu_version, 48 * 1024 * 1024)
+        est_bytes = (
+            batch_block * orig_k * x_2d.dtype.itemsize
+            + _row_scale_vmem_bytes(batch_block)
+            + 2 * batch_block * 128 * 4
+            + (2 * 8 * 128 * 2)
+            + (128 * 128 * 2)
+            + n_w_slots * out_block * (orig_k * w_qkv.dtype.itemsize + 8 * 4)
+            + (batch_block * out_block * 2 if split_kv_tiles else 0)
+            + num_kv_heads * batch_block * pairs_per_kv * 2 * 128 * 2
+            + batch_block * kv_rows * kv_packing * 128 * target_kv_dtype.itemsize
+        )
+        vmem_limit_bytes: int | None = min(
+            max(est_bytes + 4 * 1024 * 1024, 8 * 1024 * 1024), upper
+        )
+        w_in = pltpu.with_memory_space_constraint(w_qkv, pltpu.HBM)
+        ws_in = pltpu.with_memory_space_constraint(ws_2d, pltpu.HBM)
+    else:
+        vmem_limit_bytes = None
+        w_in = w_qkv
+        ws_in = ws_2d
+
+    interpret_arg: Any = (
+        interpret
+        if isinstance(interpret, pltpu.InterpretParams)
+        else (
+            (True if resolved_pack == "bitcast_u32" else pltpu.InterpretParams())
+            if interpret
+            else False
+        )
+    )
+    buf_sfx = "" if n_w_slots == 2 else f"_b{n_w_slots}"
+    kernel = pl.pallas_call(
+        functools.partial(
+            _fp8_qkv_norm_rope_pack_kernel,
+            num_q_heads=num_q_heads,
+            num_kv_heads=num_kv_heads,
+            out_block=out_block,
+            n_out=n_out,
+            n_w_slots=n_w_slots,
+            split_kv_tiles=split_kv_tiles,
+            kv_dtype=target_kv_dtype,
+            k_scale=k_scale,
+            v_scale=v_scale,
+            eps=eps,
+            pack_mode=resolved_pack,
+        ),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=0,
+            in_specs=[
+                pl.BlockSpec((batch_block, orig_k), lambda: (0, 0)),
+                pl.BlockSpec(memory_space=pltpu.HBM),
+                pl.BlockSpec(memory_space=pltpu.HBM),
+                pl.BlockSpec((1, batch_block), lambda: (0, 0)),
+                pl.BlockSpec((batch_block, 128), lambda: (0, 0)),
+                pl.BlockSpec((batch_block, 128), lambda: (0, 0)),
+                pl.BlockSpec((128,), lambda: (0,)),
+                pl.BlockSpec((128,), lambda: (0,)),
+                pl.BlockSpec((128, 128), lambda: (0, 0)),
+            ],
+            out_specs=[
+                pl.BlockSpec(
+                    (num_kv_heads, batch_block, pairs_per_kv, 2, 128),
+                    lambda: (0, 0, 0, 0, 0),
+                ),
+                pl.BlockSpec(
+                    (batch_block, kv_rows, kv_packing, 128),
+                    lambda: (0, 0, 0, 0),
+                ),
+            ],
+            scratch_shapes=[
+                pltpu.VMEM((n_w_slots, out_block, orig_k), w_qkv.dtype),
+                pltpu.VMEM((n_w_slots, 1, out_block), jnp.float32),
+                (
+                    pltpu.VMEM((batch_block, out_block), jnp.bfloat16)
+                    if split_kv_tiles
+                    else None
+                ),
+                pltpu.SemaphoreType.DMA((n_w_slots,)),
+                pltpu.SemaphoreType.DMA((n_w_slots,)),
+            ],
+            grid=(),
+        ),
+        out_shape=[
+            jax.ShapeDtypeStruct(
+                (num_kv_heads, padded_t, pairs_per_kv, 2, 128), jnp.bfloat16
+            ),
+            jax.ShapeDtypeStruct((padded_t, kv_rows, kv_packing, 128), target_kv_dtype),
+        ],
+        compiler_params=pltpu.CompilerParams(vmem_limit_bytes=vmem_limit_bytes),
+        interpret=interpret_arg,
+        name=f"fp8_qkv_norm_rope_pack_{batch_block}_{out_block}_{orig_k}{buf_sfx}",
+    )
+
+    q_packed, kv_merged = kernel(
+        x_2d,
+        w_in,
+        ws_in,
+        x_scale_row,
+        cos_pos,
+        sin_pos,
+        q_norm_w,
+        k_norm_w,
+        eff_perm,
+    )
+    if orig_t < padded_t:
+        q_packed = q_packed[:, :orig_t]
+        kv_merged = kv_merged[:orig_t]
+    return q_packed, kv_merged
+
+
+def sharded_fp8_qkv_norm_rope_pack(
+    x_q: jax.Array,
+    x_scale: jax.Array,
+    w_qkv: jax.Array,
+    w_scale: jax.Array,
+    positions: Any,
+    cos_sin_cache: tuple[jax.Array, jax.Array] | None,
+    q_norm_w: jax.Array,
+    k_norm_w: jax.Array,
+    kv_dtype: Any,
+    *,
+    mesh: Mesh,
+    num_q_heads: int,
+    num_kv_heads: int,
+    k_scale: float | None = None,
+    v_scale: float | None = None,
+    eps: float = 1e-6,
+    cos_sin_pos: tuple[jax.Array, jax.Array] | None = None,
+    perm_128: jax.Array | None = None,
+    pack_mode: Literal["auto", "bitcast_u32", "reshape"] = "auto",
+    backend: MatmulBackend = "auto",
+    interpret: bool | pltpu.InterpretParams = False,
+    pack_interpret: bool = False,
+) -> tuple[jax.Array, jax.Array]:
+    """Run column-parallel FP8 ``qkv_proj`` + Q/K RMSNorm + RoPE + RPA v3 packing."""
+    tp = int(mesh.shape[TP_AXIS])
+    local_q_heads = num_q_heads // tp
+    local_kv_heads = num_kv_heads // tp
+    orig_t = x_q.reshape(-1, x_q.shape[-1]).shape[0]
+    orig_k = x_q.shape[-1]
+    is_matmul_interp = bool(interpret)
+    eff_fused_interp: bool | pltpu.InterpretParams = (
+        interpret if is_matmul_interp else pack_interpret
+    )
+    group_size = local_q_heads // max(local_kv_heads, 1)
+    uniform_tiles = (
+        local_kv_heads > 0
+        and local_q_heads % local_kv_heads == 0
+        and local_kv_heads <= 16
+        and group_size in (local_kv_heads, 2 * local_kv_heads)
+    )
+    can_fuse = (
+        backend != "xla"
+        and (bool(eff_fused_interp) or get_tpu_version() >= 7)
+        and orig_t <= 320
+        and orig_k % 128 == 0
+        and x_q.dtype == w_qkv.dtype
+        and q_norm_w.shape == (128,)
+        and k_norm_w.shape == (128,)
+        and uniform_tiles
+    )
+
+    if cos_sin_pos is None:
+        if positions is None or cos_sin_cache is None:
+            raise ValueError(
+                "positions and cos_sin_cache are required when cos_sin_pos is None"
+            )
+        cos_pos, sin_pos = _slice_rope_cache_128(positions, cos_sin_cache)
+    else:
+        cos_pos, sin_pos = cos_sin_pos
+    eff_perm = (
+        _half_swap_perm(128, dtype=jnp.bfloat16) if perm_128 is None else perm_128
+    )
+    q_packed_spec = P(TP_AXIS, None, None, None, None)
+    kv_merged_spec = P(None, TP_AXIS, None, None)
+
+    if can_fuse:
+
+        def _fused_local(
+            xq_l: jax.Array,
+            xs_l: jax.Array,
+            w_l: jax.Array,
+            ws_l: jax.Array,
+            cos_l: jax.Array,
+            sin_l: jax.Array,
+            qw_l: jax.Array,
+            kw_l: jax.Array,
+            perm_l: jax.Array,
+        ) -> tuple[jax.Array, jax.Array]:
+            return pallas_fp8_qkv_norm_rope_pack(
+                xq_l,
+                xs_l,
+                w_l,
+                ws_l,
+                None,
+                None,
+                qw_l,
+                kw_l,
+                kv_dtype,
+                num_q_heads=local_q_heads,
+                num_kv_heads=local_kv_heads,
+                k_scale=k_scale,
+                v_scale=v_scale,
+                eps=eps,
+                cos_sin_pos=(cos_l, sin_l),
+                perm_128=perm_l,
+                pack_mode=pack_mode,
+                interpret=eff_fused_interp,
+            )
+
+        return jax.shard_map(
+            _fused_local,
+            mesh=mesh,
+            in_specs=(
+                P(),
+                P(),
+                P(TP_AXIS, None),
+                P(TP_AXIS),
+                P(),
+                P(),
+                P(),
+                P(),
+                P(),
+            ),
+            out_specs=(q_packed_spec, kv_merged_spec),
+            check_vma=False,
+        )(
+            x_q,
+            x_scale,
+            w_qkv,
+            w_scale,
+            cos_pos,
+            sin_pos,
+            q_norm_w,
+            k_norm_w,
+            eff_perm,
+        )
+
+    qkv_out = sharded_fp8_matmul(
+        x_q,
+        w_qkv,
+        w_scale,
+        P(TP_AXIS, None),
+        mesh=mesh,
+        x_scale=x_scale,
+        out_dtype=jnp.bfloat16,
+        backend=backend,
+        interpret=is_matmul_interp,
+    )
+
+    def _fallback_pack(
+        qkv_l: jax.Array,
+        cos_l: jax.Array,
+        sin_l: jax.Array,
+        qw_l: jax.Array,
+        kw_l: jax.Array,
+        perm_l: jax.Array,
+    ) -> tuple[jax.Array, jax.Array]:
+        return pallas_qkv_norm_rope_pack(
+            qkv_l,
+            None,
+            None,
+            qw_l,
+            kw_l,
+            kv_dtype,
+            num_q_heads=local_q_heads,
+            num_kv_heads=local_kv_heads,
+            k_scale=k_scale,
+            v_scale=v_scale,
+            eps=eps,
+            cos_sin_pos=(cos_l, sin_l),
+            perm_128=perm_l,
+            pack_mode=pack_mode,
+            interpret=is_matmul_interp or pack_interpret,
+        )
+
+    return jax.shard_map(
+        _fallback_pack,
+        mesh=mesh,
+        in_specs=(P(None, TP_AXIS), P(), P(), P(), P(), P()),
+        out_specs=(q_packed_spec, kv_merged_spec),
+        check_vma=False,
+    )(qkv_out, cos_pos, sin_pos, q_norm_w, k_norm_w, eff_perm)
 
 
 def _unpack_attn_fp8_pallas_kernel(
@@ -1078,10 +1829,12 @@ __all__ = [
     "build_rope_cache",
     "fused_add_rms_norm",
     "fused_add_rms_norm_fp8_quant",
+    "pallas_fp8_qkv_norm_rope_pack",
     "pallas_qk_norm_rope_pack",
     "pallas_qkv_norm_rope_pack",
     "pallas_rms_norm_fp8_quant",
     "pallas_unpack_attn_fp8_quant",
     "rms_norm",
     "rms_norm_fp8_quant",
+    "sharded_fp8_qkv_norm_rope_pack",
 ]
