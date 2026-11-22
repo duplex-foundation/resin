@@ -83,7 +83,7 @@ def test_serve_builds_the_workload_and_keeps_prefix_cache(
         closed = False
         cache_parent_capacity = 4868
         cache_layout = SimpleNamespace(
-            groups=lambda: [SimpleNamespace(block_tokens=256, blocks_per_slab=1)]
+            groups=(SimpleNamespace(block_tokens=256, blocks_per_slab=1),)
         )
 
         def __init__(self, runner, **kwargs):
@@ -156,7 +156,7 @@ def test_serve_flags_override_the_chunk_and_conservativeness(monkeypatch, tmp_pa
         closed = False
         cache_parent_capacity = 4868
         cache_layout = SimpleNamespace(
-            groups=lambda: [SimpleNamespace(block_tokens=256, blocks_per_slab=1)]
+            groups=(SimpleNamespace(block_tokens=256, blocks_per_slab=1),)
         )
 
         def __init__(self, runner, **kwargs):
