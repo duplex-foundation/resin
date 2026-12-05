@@ -207,47 +207,26 @@ def test_tpu_factory_uses_the_workload_shape(monkeypatch, tmp_path):
         )
 
 
-def test_qwen3_recipe_uses_the_checkpoint_template(monkeypatch, tmp_path):
-    from resin.recipe import Message, RenderOptions, Role, Text, Thinking
+def test_qwen3_recipe_uses_the_checkpoint_template(tmp_path):
+    from test_qwen3_recipe import MARKERS
+    from test_recipe import _byte_tokenizer
 
-    seen = {}
+    from resin.recipe import Message, NativeRecipe, Role, Text
 
-    class Tokenizer:
-        eos_token_id = 151645
-
-        def apply_chat_template(self, messages, **kwargs):
-            seen["messages"] = messages
-            seen["kwargs"] = kwargs
-            return [9, 8]
-
-        def decode(self, ids, skip_special_tokens=True):
-            del skip_special_tokens
-            return "AB"[: len(list(ids))]
-
-    monkeypatch.setattr(
-        "transformers.AutoTokenizer.from_pretrained",
-        lambda *args, **kwargs: Tokenizer(),
-    )
+    tokenizer = _byte_tokenizer()
+    tokenizer.add_special_tokens(list(MARKERS))
+    tokenizer.save(str(tmp_path / "tokenizer.json"))
     recipe = create_recipe(get_model("qwen3-32b"), tmp_path)
-    assert recipe.stop_token_ids == [151645]
+    assert type(recipe) is NativeRecipe
+    assert recipe.stop_token_ids == [
+        tokenizer.token_to_id("<|im_end|>"),
+        tokenizer.token_to_id("<|endoftext|>"),
+    ]
     prompt = recipe.render([Message(Role.USER, [Text("Hello")])])
-    assert list(prompt.token_ids) == [9, 8]
-    assert seen["messages"] == [{"role": "user", "content": "Hello"}]
-    assert seen["kwargs"]["enable_thinking"] is False
-    assert seen["kwargs"]["add_generation_prompt"] is True
-    recipe.render(
-        [Message(Role.USER, [Text("Hello")])],
-        options=RenderOptions(reasoning_effort="high"),
+    text = tokenizer.decode(
+        [int(token) for token in prompt.token_ids], skip_special_tokens=False
     )
-    assert seen["kwargs"]["enable_thinking"] is True
-    parser = recipe.create_parser(prompt)
-    assert parser.feed([1])[0].delta == "A"
-    assert parser.feed([1])[0].delta == "B"
-    assert parser.finish("stop") == []
-    with pytest.raises(ValueError, match="text only"):
-        recipe.render([Message(Role.USER, [Thinking("secret")])])
-    with pytest.raises(ValueError, match="tools"):
-        recipe.render([Message(Role.USER, [Text("Hello")])], tools=(object(),))
+    assert text == "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n"
 
 
 @pytest.mark.skipif(
