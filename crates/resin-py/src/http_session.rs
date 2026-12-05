@@ -424,7 +424,11 @@ impl Session {
                         .map_err(|_| {
                             PyValueError::new_err("max_output_tokens must fit in a uint32")
                         })?,
-                    self.stop_token_ids.to_vec(),
+                    if request.ignore_eos {
+                        Vec::new()
+                    } else {
+                        self.stop_token_ids.to_vec()
+                    },
                     request.temperature,
                     request.top_p,
                     request.top_k,
@@ -810,6 +814,16 @@ fn render_job(
     defer_custom_parser: bool,
 ) -> RenderedJob {
     Python::attach(|py| {
+        if let Some(prompt) = &request.prompt {
+            let native = recipe
+                .bind(py)
+                .cast::<NativeRecipe>()
+                .map_err(|_| PyValueError::new_err("raw prompts require a native recipe"))?;
+            let native = native.borrow();
+            let rendered = native.render_raw(py, prompt)?;
+            let parser = Py::new(py, native.create_parser(py, &rendered)?)?.into_any();
+            return Ok(Rendered::Ready((rendered.token_ids, None, parser)));
+        }
         let input = render_input(py, recipe, request)?;
         if let Ok(native) = recipe.bind(py).cast::<NativeRecipe>() {
             let native = native.borrow();
