@@ -299,7 +299,11 @@ impl Session {
                         .map_err(|_| {
                             PyValueError::new_err("max_output_tokens must fit in a uint32")
                         })?,
-                    self.stop_token_ids.to_vec(),
+                    if job.request.ignore_eos {
+                        Vec::new()
+                    } else {
+                        self.stop_token_ids.to_vec()
+                    },
                     job.request.temperature,
                     job.request.top_p,
                     job.request.top_k,
@@ -405,7 +409,8 @@ impl Session {
             let Some(request) = self.active.get_mut(&request_id) else {
                 continue;
             };
-            if !tokens.is_empty() && request.first_token_at.is_none() {
+            let first_batch = !tokens.is_empty() && request.first_token_at.is_none();
+            if first_batch {
                 request.first_token_at = Some(Instant::now());
                 if let Some(metrics) = &self.metrics {
                     metrics.observe_first_token(request.started.elapsed().as_secs_f64());
@@ -491,6 +496,16 @@ impl Session {
                 Ok(events) => {
                     request.stream.events = events;
                     request.stream.scores = scores;
+                    // A first token that decodes to no text still has to reach
+                    // the client now: clients time the first chunk, not the
+                    // first character. Sent outside the stream buffer so
+                    // coalescing and score delivery are unchanged.
+                    if first_batch && request.stream.events.is_empty() {
+                        let _ = request.events.try_send(GenerationEvent::TextDelta {
+                            delta: String::new(),
+                            logprobs: Vec::new(),
+                        });
+                    }
                     !request
                         .stream
                         .ready(self.stream_interval, finished.is_some())
@@ -643,6 +658,16 @@ fn render_custom<'py>(
 /// Render prompt/media and create its parser off the engine thread.
 pub(crate) fn render_job(recipe: &Py<PyAny>, job: &GenerationJob) -> RenderedJob {
     Python::attach(|py| {
+        if let Some(prompt) = &job.request.prompt {
+            let native = recipe
+                .bind(py)
+                .cast::<NativeRecipe>()
+                .map_err(|_| PyValueError::new_err("raw prompts require a native recipe"))?;
+            let native = native.borrow();
+            let rendered = native.render_raw(py, prompt)?;
+            let parser = Py::new(py, native.create_parser(py, &rendered)?)?.into_any();
+            return Ok((rendered.token_ids, None, parser));
+        }
         let input = render_input(py, recipe, &job.request)?;
         if let Ok(native) = recipe.bind(py).cast::<NativeRecipe>() {
             let native = native.borrow();
