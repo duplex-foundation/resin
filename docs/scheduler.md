@@ -96,6 +96,8 @@ generation cap. `schedule_conservativeness` scales that estimate:
 - smaller values admit more concurrent work and may replay more often;
 - `1.0` is the default, while `0.0` is maximally aggressive.
 
+The TPU qwen3-32b preset keeps `1.0`. `scripts/tpu_serve.py` exposes that value as `--schedule-conservativeness`. The 8k/1k TTFT runs pass `--schedule-conservativeness 0`.
+
 The estimated new-token ratio begins at
 `min(0.7 * schedule_conservativeness, 1.0)`, decays during successful decode,
 and is raised from observed progress after a retraction. `Engine.new_token_ratio`
