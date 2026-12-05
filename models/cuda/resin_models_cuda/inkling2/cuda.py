@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import socket
 from collections.abc import Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
@@ -11,7 +12,7 @@ from typing import cast
 import numpy as np
 import torch
 
-from resin import BatchPhase, RunnerConfig
+from resin import BatchPhase, BatchPlan, RunnerConfig
 from resin.backend.capacity import plan_cache_capacity
 from resin.backend.cuda.completion import (
     CudaContinuation,
@@ -49,6 +50,14 @@ from resin.backend.topology import ParallelismCapabilities
 from resin.backend.torch import use_default_dtype
 from resin.models.inkling2.config import Inkling2Config
 from resin.models.inkling2.dspark import Inkling2DSparkConfig
+from resin.models.vision import (
+    image_grid,
+    media_identity,
+    media_key,
+    packed_images,
+    span_slices,
+)
+from resin.recipe import Media
 from resin_models_cuda.inkling2.cache import (
     PREFILL_CHUNK_SIZE,
     CacheArena,
@@ -66,6 +75,25 @@ from resin_models_cuda.inkling2.model import DecoderLayer, Inkling2Target
 from resin_models_cuda.inkling2.vision import Inkling2VisionEncoder
 from resin_models_cuda.inkling2.vision_weights import load_vision_weights
 from resin_models_cuda.inkling2.weights import load_target_weights
+
+
+def _use_flashinfer_allreduce(parallel: TensorParallelContext) -> bool:
+    if not parallel.enabled:
+        return False
+
+    from flashinfer.comm.mnnvl import TorchDistBackend, is_multicast_supported
+    from flashinfer.utils import is_confidential_compute
+
+    # Agree before selecting a CUDA workspace shared by all attention TP ranks.
+    hostname = socket.gethostname()
+    multicast = not is_confidential_compute() and is_multicast_supported(
+        torch.cuda.current_device()
+    )
+    comm = TorchDistBackend(group=parallel.process_group)
+    return all(
+        host == hostname and supported
+        for host, supported in comm.allgather((hostname, multicast))
+    )
 
 
 @dataclass(frozen=True)
@@ -89,7 +117,6 @@ class Inkling2CudaRunner(CudaRunner):
         prefill_chunk_size: int = PREFILL_CHUNK_SIZE,
         speculative_draft_tokens: int = 7,
         expert_backend: str = "triton",
-        fast_allreduce: bool = False,
         fused_attention_prologue: bool = False,
         cuda_graph_prefill: str = "breakable",
         cuda_graph_decode: str = "full",
@@ -158,6 +185,7 @@ class Inkling2CudaRunner(CudaRunner):
         self.raw_config = read_config(self.model_path)
         self.config = Inkling2Config.from_hugging_face(self.raw_config)
         self.draft_config = Inkling2DSparkConfig.from_hugging_face(self.raw_config)
+        self.draft_config.validate_target(self.config)
         if max_seq_len > min(
             self.config.max_position_embeddings,
             self.draft_config.max_position_embeddings,
@@ -200,12 +228,13 @@ class Inkling2CudaRunner(CudaRunner):
         if self._draft is not None:
             self._draft.to_empty(device=self.device).eval()
             self.weight_load["draft"] = load_draft_weights(self.model_path, self._draft)
+        use_flashinfer = _use_flashinfer_allreduce(parallel)
         self._allreduce = FlashInferAllReduce(
             parallel,
             max_token_num=max_batch_size * (speculative_draft_tokens + 1),
             hidden_dim=self.config.hidden_size,
             dtype=torch.bfloat16,
-            enabled=fast_allreduce,
+            enabled=use_flashinfer,
         )
         layers = cast(Sequence[DecoderLayer], self._model.layers)
         self._expert_allreduce = (
@@ -214,7 +243,7 @@ class Inkling2CudaRunner(CudaRunner):
                 max_token_num=max_batch_size * (speculative_draft_tokens + 1),
                 hidden_dim=self.config.hidden_size,
                 dtype=torch.float32,
-                enabled=fast_allreduce,
+                enabled=use_flashinfer,
             )
             if layers[0].mlp.experts.replicated_ep is not None
             else None
@@ -228,20 +257,36 @@ class Inkling2CudaRunner(CudaRunner):
             for module in self._draft.modules():
                 if isinstance(module, (DSparkAttention, DSparkLayer)):
                     module.allreduce = self._allreduce.sum
-        if fused_attention_prologue:
-            from resin_models_cuda.inkling2.fa4_bias import warm_native_bias
+        from resin_models_cuda.inkling2.fa4_bias import (
+            NARROW_PACKED_GROUP,
+            packed_decode_group,
+            warm_native_bias,
+        )
 
-            for kv_heads in sorted({layer.attn.kv_heads for layer in layers}):
-                warm_native_bias(kv_heads, self.device)
+        native_bias_geometries = {
+            (layer.attn.kv_heads, layer.attn.heads // layer.attn.kv_heads)
+            for layer in layers
+            if layer.attn.native_bias_padded_group is not None
+        }
+        if fused_attention_prologue and native_bias_geometries:
+            for kv_heads, heads_per_kv in sorted(native_bias_geometries):
+                warm_native_bias(kv_heads, self.device, heads_per_kv=heads_per_kv)
         self.benchmark_metadata["allreduce_backend"] = self._allreduce.backend
         self.benchmark_metadata["attention_prologue"] = (
             "fused" if fused_attention_prologue else "separate"
         )
-        self.benchmark_metadata["target_attention"] = (
-            "native-relative-bias"
-            if fused_attention_prologue and layers[0].attn.kv_heads in (2, 4, 8)
-            else "generic-fa4"
-        )
+        target_attention = "generic-fa4"
+        if fused_attention_prologue and native_bias_geometries:
+            target_attention = "native-relative-bias"
+        elif any(
+            layer.attn.head_dim == 128
+            and (group := packed_decode_group(layer.attn.heads, layer.attn.kv_heads))
+            is not None
+            and group <= NARROW_PACKED_GROUP
+            for layer in layers
+        ):
+            target_attention = "packed-fa4-decode"
+        self.benchmark_metadata["target_attention"] = target_attention
         self.benchmark_metadata["expert_allreduce_backend"] = (
             self._expert_allreduce.backend
             if self._expert_allreduce is not None
@@ -254,6 +299,16 @@ class Inkling2CudaRunner(CudaRunner):
             attn_tp=parallel.size,
             prefill_chunk_size=prefill_chunk_size,
             draft_enabled=bool(speculative_draft_tokens),
+        )
+        from resin_models_cuda.inkling2.prefill_attention import warm_prefill_split
+
+        warm_prefill_split(
+            self.config.num_attention_heads // parallel.size,
+            geometry.kv_heads,
+            self.config.rel_extent,
+            self.device,
+            prefill_chunk_size=prefill_chunk_size,
+            max_sequence_length=max_seq_len,
         )
         self.cache_geometry = geometry
         torch.cuda.synchronize(self.device)
@@ -300,6 +355,31 @@ class Inkling2CudaRunner(CudaRunner):
             self._graph_acceptance,
             self._graph_inputs,
         ) = {}, {}, {}, {}
+        # Graphs replay serially. Share verification history across all buckets
+        # instead of pinning a separate multi-megabyte state per row per graph.
+        self._checkpoint_buffers = (
+            tuple(
+                torch.empty(shape, dtype=torch.bfloat16, device=self.device)
+                for shape in (
+                    (
+                        max_batch_size,
+                        geometry.target_layers,
+                        geometry.state_length,
+                        geometry.state_width,
+                    ),
+                    (
+                        max_batch_size,
+                        speculative_draft_tokens + 1,
+                        geometry.target_layers,
+                        geometry.state_width,
+                    ),
+                )
+            )
+            if self._draft is not None
+            else None
+        )
+        self._graph_checkpoint_inputs = {}
+        self._checkpoint_inputs = None
         self._continuation = CudaContinuation()
         shapes = resolve_decode_graph_shapes(
             cuda_graph_decode_shapes,
@@ -335,12 +415,17 @@ class Inkling2CudaRunner(CudaRunner):
     def speculative_stats(self):
         return self._speculation.snapshot(include_draft_tokens=True)
 
-    def _initial_state(self, cache, positions):
+    def _initial_state(self, cache, positions, *, out=None):
+        if positions.is_cuda:
+            state = cache.load_initial_state(positions, out=out)
+            if state is not None:
+                return state
         state = cache.state_at((positions - 1).clamp_min(0)[:, None])[:, 0]
         return torch.where(
             (positions == 0)[:, None, None, None],
             torch.zeros((), dtype=state.dtype, device=state.device),
             state,
+            out=out,
         )
 
     def _decode(
@@ -354,9 +439,13 @@ class Inkling2CudaRunner(CudaRunner):
         valid_rows=None,
         phase_timing=None,
     ):
+        self._checkpoint_inputs = None
         if phase_timing is not None:
             phase_timing.mark(0)
-        initial = self._initial_state(cache, positions)
+        buffers = self._checkpoint_buffers
+        initial = self._initial_state(
+            cache, positions, out=None if buffers is None else buffers[0][: len(ids)]
+        )
         width = self.speculative_draft_tokens + 1
         if self._draft is None:
             drafts = ids[:, None][:, :0]
@@ -376,20 +465,7 @@ class Inkling2CudaRunner(CudaRunner):
         if phase_timing is not None:
             phase_timing.mark(1)
         verify_positions = positions[:, None] + torch.arange(width, device=self.device)
-        conv_inputs = (
-            torch.empty(
-                (
-                    ids.shape[0],
-                    width,
-                    self.config.num_hidden_layers,
-                    self.cache_geometry.state_width,
-                ),
-                dtype=torch.bfloat16,
-                device=self.device,
-            )
-            if self._draft is not None
-            else None
-        )
+        conv_inputs = None if buffers is None else buffers[1][: len(ids)]
         with (
             self._parallel_graph_capacity(
                 ids.shape[0] * width, valid_rows=valid_rows * width
@@ -412,20 +488,38 @@ class Inkling2CudaRunner(CudaRunner):
         targets = sample(logits, None)
         acceptance = DeviceAcceptance.from_samples(drafts, targets, positions)
         accepted = acceptance.counts.long()
+        stored_state = False
         if self._draft is not None:
             assert conv_inputs is not None
-            final_state = select_convolution_state(initial, conv_inputs, accepted)
             features = self._draft.inject_target(taps, verify_positions, cache)
+            self._checkpoint_inputs = initial, conv_inputs, features, positions
             selected = features[
                 torch.arange(ids.shape[0], device=self.device), accepted - 1
             ]
             cache.store_draft_features(
                 (positions + accepted - 1)[:, None], selected[:, None]
             )
-        cache.store_state((positions + accepted - 1)[:, None], final_state[:, None])
+            stored_state = cache.store_accepted_state(
+                positions, initial, conv_inputs, accepted
+            )
+            if not stored_state:
+                final_state = select_convolution_state(initial, conv_inputs, accepted)
+        if not stored_state:
+            cache.store_state((positions + accepted - 1)[:, None], final_state[:, None])
         if phase_timing is not None:
             phase_timing.mark(3)
         return acceptance, logits
+
+    def _copy_state_checkpoints(self, storage, addresses, *, candidates, ends):
+        if self._checkpoint_inputs is None:
+            from resin.backend.cuda.state_triton import copy_state
+
+            return copy_state(storage, addresses, candidates=candidates, ends=ends)
+        from resin_models_cuda.inkling2.kernels import copy_state_checkpoints
+
+        return copy_state_checkpoints(
+            storage, addresses, candidates, ends, *self._checkpoint_inputs
+        )
 
     def _new_decode_graph_step(self, shape):
         size, width, algorithm = shape
@@ -470,6 +564,7 @@ class Inkling2CudaRunner(CudaRunner):
                 acceptance,
                 logits,
             )
+            self._graph_checkpoint_inputs[shape] = self._checkpoint_inputs
             output.copy_(acceptance.tokens)
 
         inputs = {
@@ -489,14 +584,7 @@ class Inkling2CudaRunner(CudaRunner):
             phase_timing=phase_timing,
         )
 
-    def _validate_plan(self, plan):
-        from resin.recipe import Inkling2Media
-
-        if any(
-            media is not None and not isinstance(media, Inkling2Media)
-            for media in plan.media
-        ):
-            raise TypeError("Inkling 2 requires its native prepared image payload")
+    def _validate_plan(self, plan: BatchPlan) -> tuple[tuple[int, int], ...]:
         return validate_hybrid_plan(
             plan,
             label="Inkling 2",
@@ -519,6 +607,7 @@ class Inkling2CudaRunner(CudaRunner):
         )
 
     def _prefill(self, plan, cache_plan, *, context=None):
+        self._checkpoint_inputs = None
         if plan is not None:
             staging = TensorStager(self.device)
             cache = self._cache.tensorize(cache_plan, staging)
@@ -528,10 +617,7 @@ class Inkling2CudaRunner(CudaRunner):
         logits, scores = [], []
         for row in range(count):
             if plan is None or row >= plan.num_sequences:
-                if self._prefill_graph_active:
-                    self._empty_prefill_regions()
-                else:
-                    self._model.forward_experts_empty()
+                self._model.forward_experts_empty()
                 continue
             start, end = map(int, plan.token_indptr[row : row + 2])
             row_cache, row_ids, row_positions = (
@@ -575,52 +661,50 @@ class Inkling2CudaRunner(CudaRunner):
             prompt_logprobs=PromptScores.concat(scores),
         )
 
-    def _features_for(self, sequence_id, media):
+    def _features_for(self, sequence_id: int, media: tuple[Media, ...]) -> torch.Tensor:
         existing = self._media_features.get(sequence_id)
-        if existing is not None and existing[0] != media.digest:
+        if existing is not None and existing[0] != media_identity(media):
             raise ValueError("Inkling 2 image payload changed during a request")
         if existing is None:
-            cached = self._vision_feature_cache.get(media.digest)
+            side = self._vision.patch_size * self._vision.merge_size
+            image_grid(media, side)
+            cached = self._vision_feature_cache.get(media_key(media))
             if cached is None:
-                if media.pixel_values is None or media.image_grid_thw is None:
-                    raise ValueError(
-                        "Inkling 2 image placeholders require pixels and grids"
-                    )
+                pixels, grid = packed_images(media, side, channels_last=True)
                 pixels = torch.as_tensor(
-                    np.array(media.pixel_values),
-                    device=self.device,
-                    dtype=torch.bfloat16,
+                    pixels, device=self.device, dtype=torch.bfloat16
                 )
-                features = self._vision(
-                    pixels, torch.from_numpy(media.image_grid_thw.copy())
-                )
+                features = self._vision(pixels, torch.from_numpy(grid))
                 if features.shape != (
-                    len(media.image_positions),
+                    sum(item.span[1] for item in media),
                     self.config.hidden_size,
                 ):
                     raise ValueError(
                         "Inkling 2 vision features do not match image placeholders"
                     )
-                cached = self._vision_feature_cache.put(media.digest, (features,))
+                cached = self._vision_feature_cache.put(media_key(media), (features,))
             (features,) = cached
-            existing = (media.digest, features)
+            assert features is not None
+            existing = (media_identity(media), features)
             self._media_features[sequence_id] = existing
         return existing[1]
 
-    def _media_embeddings(self, plan, row, ids):
+    def _media_embeddings(
+        self, plan: BatchPlan, row: int, ids: torch.Tensor
+    ) -> torch.Tensor | None:
         media = plan.media[row]
         if media is None:
             return None
+        start = int(plan.context_lengths[row])
+        slices = tuple(
+            span_slices((item.span for item in media), start, start + ids.shape[1])
+        )
+        if not slices:
+            return None
         features = self._features_for(int(plan.sequence_ids[row]), media)
         embeddings = self._model.embed_norm(self._model.embed_tokens(ids))
-        start = int(plan.context_lengths[row])
-        positions = np.asarray(media.image_positions)
-        selected = np.flatnonzero(
-            (positions >= start) & (positions < start + ids.shape[1])
-        )
-        destination = torch.as_tensor(positions[selected] - start, device=self.device)
-        source = torch.as_tensor(selected, device=self.device)
-        embeddings[0].index_copy_(0, destination, features[source])
+        for destination, source in slices:
+            embeddings[0, destination].copy_(features[source])
         return embeddings
 
     def _eager(self, plan, cache_plan):
@@ -646,6 +730,13 @@ class Inkling2CudaRunner(CudaRunner):
             plan=plan,
             scores=score_completion(logits, acceptance, plan),
         ).result()
+
+    def _before_cuda_graph_capture(self) -> None:
+        from resin.backend.cuda.state_triton import compile_state_checkpoint
+
+        compile_state_checkpoint(
+            self._cache.state_blocks[self.cache_geometry.state_group]
+        )
 
     def _after_cuda_graph_capture(self):
         self._cache.reset_null()
@@ -706,6 +797,7 @@ class Inkling2CudaRunner(CudaRunner):
         if enqueue:
             return self._enqueue_graph_output(plan, shape, inputs, feedback)
         self._run_cuda_graph("decode", shape, inputs)
+        self._checkpoint_inputs = self._graph_checkpoint_inputs[shape]
         acceptance = self._graph_acceptance[shape]
         completion = DeviceCompletion.from_acceptance(
             acceptance,
@@ -729,6 +821,7 @@ class Inkling2CudaRunner(CudaRunner):
         if feedback is not None:
             inputs.update(feedback.inputs())
         self._run_cuda_graph("decode", shape, inputs)
+        self._checkpoint_inputs = self._graph_checkpoint_inputs[shape]
         acceptance = self._graph_acceptance[shape]
         next_inputs = acceptance.feedback()
         completion = DeviceCompletion.from_acceptance(

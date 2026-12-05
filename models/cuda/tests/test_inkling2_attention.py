@@ -39,21 +39,22 @@ def cache_fixture(lengths, kv_heads):
     )
 
 
-def dense_attention(q, relative, cache, lengths, window):
+def dense_attention(q, relative, cache, lengths, window, *, query_indices=None):
+    tokens = q.shape[1]
+    if query_indices is None:
+        query_indices = torch.arange(tokens, device=q.device)
+    else:
+        q, relative = q[:, query_indices], relative[:, query_indices]
+    query_heads_per_kv_head = q.shape[2] // cache.keys.shape[-2]
     output, lse = [], []
     for row, end in enumerate(lengths.tolist()):
         logical = torch.arange(end, device=q.device)
         page = cache.groups[0].slab_ids[row, logical // 128].long()
         k, v = (
-            x[page, logical % 128].float().repeat_interleave(6, 1)
+            x[page, logical % 128].float().repeat_interleave(query_heads_per_kv_head, 1)
             for x in (cache.keys, cache.values)
         )
-        distance = (
-            end
-            - q.shape[1]
-            + torch.arange(q.shape[1], device=q.device)[:, None]
-            - logical
-        )
+        distance = end - tokens + query_indices[:, None] - logical
         scores = torch.einsum("qhd,khd->qhk", q[row].float(), k) / 128**0.5
         bias = (
             relative[row]
@@ -87,6 +88,53 @@ def capture(call):
     with torch.cuda.graph(graph):
         result = call()
     return graph, result
+
+
+def test_store_kv_unseen_chunks_reuse_compilation(monkeypatch):
+    from resin_models_cuda.inkling2.triton import _store_kv
+
+    device = torch.cuda.current_device()
+    saved = _store_kv.device_caches[device]
+    monkeypatch.setitem(_store_kv.device_caches, device, ({}, *saved[1:]))
+    variants = None
+    for tokens, start in ((128, 0), (1, 127), (129, 128), (4096, 257), (3073, 8193)):
+        positions = (
+            torch.arange(start, start + tokens, device="cuda")[None]
+            .expand(2, -1)
+            .clone()
+        )
+        cache = cache_fixture(positions[:, -1] + 1, 2)
+        keys, values = (
+            torch.randn(2, tokens, 2, 256, device="cuda").bfloat16()[..., ::2]
+            for _ in range(2)
+        )
+        for row in (None, 1):
+            active = cache if row is None else cache.row(row)
+            if row is not None:
+                # Row metadata and an odd packed-token offset lose alignment.
+                keys, values, positions = (
+                    keys[1:, 1:],
+                    values[1:, 1:],
+                    positions[:1, 1:],
+                )
+                keys.neg_()
+                values.neg_()
+            pages = active.groups[0].slab_ids.gather(1, positions // 128).long()
+            expected = [cache.keys.clone(), cache.values.clone()]
+            for output, source in zip(expected, (keys, values), strict=True):
+                output[pages, positions % 128] = source
+            active.store_kv(
+                keys, values, positions, group_index=0, layer=0, layer_count=1
+            )
+            for actual, wanted in zip(
+                (cache.keys, cache.values), expected, strict=True
+            ):
+                torch.testing.assert_close(actual, wanted, rtol=0, atol=0)
+            compiled = set(_store_kv.device_caches[device][0])
+            if variants is None:
+                variants = compiled
+            else:
+                assert compiled == variants
 
 
 @pytest.mark.parametrize("window", [None, 1023])
@@ -128,6 +176,153 @@ def test_paged_attention_and_sink_match_dense(window):
         rtol=0.02,
         atol=0.001,
     )
+
+
+def test_generic_fp32_split_kv_reuses_compilation():
+    from resin_models_cuda.inkling2 import fa4
+    from resin_models_cuda.inkling2.decode_attention import gated_decode
+
+    lengths = torch.tensor([727, 1185], dtype=torch.int32, device="cuda")
+    cache = cache_fixture(lengths, 2)
+    batch, tokens, heads = 2, 3, 12
+    q = torch.randn(batch, tokens, heads, 128, device="cuda").bfloat16() * 0.2
+    relative = torch.randn(batch, tokens, heads, 1024, device="cuda").bfloat16() * 0.05
+    gate, sinks = torch.randn_like(q), torch.randn_like(q[..., 0])
+    window = 1023
+    dense, lse = dense_attention(q, relative, cache, lengths, window)
+    expected = gated_reference(dense, lse, gate, sinks).flatten(0, 1)
+    cu_q = torch.arange(batch + 1, dtype=torch.int32, device=q.device) * tokens
+
+    def attend(splits):
+        return gated_decode(
+            q.flatten(0, 1),
+            cache.keys,
+            cache.values,
+            relative.flatten(0, 1),
+            gate.flatten(0, 1),
+            sinks.flatten(0, 1),
+            page_table=cache.groups[0].slab_ids,
+            seqused_k=lengths,
+            cu_seqlens_q=cu_q,
+            tokens=tokens,
+            num_splits=splits,
+            window_left=window,
+        )
+
+    torch.testing.assert_close(attend(2), expected, rtol=0.02, atol=0.001)
+    compiled = fa4.compile_count
+    torch.testing.assert_close(attend(4), expected, rtol=0.02, atol=0.001)
+    assert fa4.compile_count == compiled
+
+
+@pytest.mark.parametrize("heads", [6, 8])
+def test_global_prefill_split_bias_boundary_and_compilation(heads):
+    from resin_models_cuda.inkling2 import fa4
+    from resin_models_cuda.inkling2.attention import (
+        gated_attention,
+        prepare_paged_attention_batch,
+    )
+    from resin_models_cuda.inkling2.prefill_attention import (
+        _merge_gate,
+        warm_prefill_split,
+    )
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    if torch.cuda.get_device_capability(device) != (10, 3):
+        pytest.skip("requires the SM103 global prefill kernel")  # ty: ignore[too-many-positional-arguments]
+    warm_prefill_split(
+        heads, 1, 1024, device, prefill_chunk_size=4096, max_sequence_length=32768
+    )
+    fa4_compiles = fa4.compile_count
+    merge_compiles = set(_merge_gate.device_caches[device.index][0])
+
+    def check(tokens, history, pages, *, replay=False):
+        lengths = torch.tensor([history + tokens], dtype=torch.int32, device=device)
+        cache = cache_fixture(lengths, 1)
+        q = (
+            torch.randn((1, tokens, heads, 128), dtype=torch.bfloat16, device=device)
+            * 0.2
+        )
+        relative = torch.zeros((*q.shape[:3], 1024), dtype=q.dtype, device=device)
+        relative[..., 0], relative[..., 1023] = 4, 5
+        packed = torch.randn(
+            (1, tokens, heads * 128 + heads + 4), dtype=q.dtype, device=device
+        )
+        gate = packed[..., 2 : 2 + heads * 128].view_as(q)
+        sinks = packed[..., -heads:]
+        positions = history + torch.arange(tokens, device=device)[None]
+        options: dict[str, Any] = dict(
+            cache=cache,
+            group_index=0,
+            layer=0,
+            layer_count=1,
+            positions=positions,
+            sequence_lengths=lengths,
+            max_sequence_length=history + tokens,
+            softmax_scale=128**-0.5,
+            relative_logits=relative.flatten(0, 1),
+        )
+        batch_args: dict[str, Any] = dict(batch=1, tokens=tokens, layer_counts={0: 1})
+        prepared = prepare_paged_attention_batch(
+            cache,
+            lengths,
+            history + tokens,
+            global_prefill_relative_extent=1024,
+            **batch_args,
+        )
+        stock = prepare_paged_attention_batch(
+            cache,
+            lengths,
+            history + tokens,
+            **batch_args,
+        )
+        split = prepared.global_prefill_split
+        assert stock.global_prefill_split is None
+        if pages:
+            assert split is not None and split.pages == pages
+            assert split.far_lengths.item() == pages * 128
+            assert split.near_lengths.item() == history + tokens - pages * 128
+        else:
+            assert split is None
+
+        def attend(batch=prepared):
+            return gated_attention(q, gate, sinks, prepared_batch=batch, **options)
+
+        indices = torch.tensor([0, 1, 127, 128, tokens - 1], device=device)
+
+        def assert_dense(actual):
+            out, lse = dense_attention(
+                q, relative, cache, lengths, None, query_indices=indices
+            )
+            expected = gated_reference(out, lse, gate[:, indices], sinks[:, indices])
+            torch.testing.assert_close(
+                actual[:, indices], expected, rtol=0.014, atol=0.0005
+            )
+
+        actual = attend()
+        torch.testing.assert_close(
+            actual,
+            attend(stock),
+            rtol=0.014 if pages else 0,
+            atol=0.0005 if pages else 0,
+        )
+        assert_dense(actual)
+        if replay:
+            graph, actual = capture(attend)
+            q.mul_(-0.875)
+            sinks.add_(0.25)
+            reordered = cache.groups[0].slab_ids.flip(1)
+            cache.groups[0].slab_ids.copy_(reordered)
+            prepared.page_tables[0][0].copy_(reordered)
+            graph.replay()
+            torch.testing.assert_close(actual, attend(), rtol=0, atol=0)
+            assert_dense(actual)
+
+    check(1024, 16384 + 1022, 0)
+    check(1024, 16384 + 1023, 128, replay=True)
+    check(1153, 16384 + 1024 + 128, 129)
+    assert fa4.compile_count == fa4_compiles
+    assert set(_merge_gate.device_caches[device.index][0]) == merge_compiles
 
 
 def pad_and_shear(q, relative, used, local):

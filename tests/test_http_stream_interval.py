@@ -10,7 +10,7 @@ from functools import partial
 import numpy as np
 import pytest
 import test_http_lifecycle as lifecycle
-from http_packets import decoded_events, ingress
+from http_packets import admit_and_wait, decoded_events, ingress
 from test_http_logprobs import collect_scores, events, request, score_bytes
 from test_recipe import _byte_tokenizer
 
@@ -176,7 +176,7 @@ def test_first_output_is_immediate_then_token_interval_and_final_residual(
     interval, expected
 ):
     with session_case(list("abcdef"), interval) as (session, engine, _, recipe):
-        session.admit(admission("one", 6))
+        admit_and_wait(session, admission("one", 6))
         output = []
         for delta in expected:
             step = tick(session, engine)
@@ -185,7 +185,7 @@ def test_first_output_is_immediate_then_token_interval_and_final_residual(
         assert output[-1][1]["type"] == "finished"
         assert output[-1][1]["data"]["reason"] == "length"
         assert_scores(output, recipe.ids)
-        assert session.active_count == 0 and not engine.has_work()
+        assert not engine.has_work()
 
 
 def test_verified_blocks_count_tokens_and_coalesce_without_waiting_for_more_steps():
@@ -195,7 +195,7 @@ def test_verified_blocks_count_tokens_and_coalesce_without_waiting_for_more_step
         _,
         recipe,
     ):
-        session.admit(admission("block", 7))
+        admit_and_wait(session, admission("block", 7))
         output = []
         for expected in ("a", "", "bcde", "fg"):
             step = tick(session, engine)
@@ -213,7 +213,7 @@ def test_raw_only_flushes_never_consume_the_first_semantic_output():
         _,
         recipe,
     ):
-        session.admit(admission("headers", 4))
+        admit_and_wait(session, admission("headers", 4))
         output = []
         for index, expected in enumerate(("", "", "a", "b")):
             step = tick(session, engine)
@@ -238,7 +238,7 @@ def test_silent_first_token_sends_one_empty_chunk_and_later_silent_tokens_none()
         _,
         _,
     ):
-        session.admit(admission("silent", 3))
+        admit_and_wait(session, admission("silent", 3))
         deltas = [
             [data["delta"] for _, data in text_events(tick(session, engine))]
             for _ in range(3)
@@ -270,7 +270,7 @@ def test_terminal_paths_flush_residual_and_stops_still_parse_every_step(
 ):
     eos = pieces[-1] if ending == "eos" else None
     with session_case(pieces, 8, eos=eos) as (session, engine, runner, recipe):
-        session.admit(admission("terminal", limit, stops=stops))
+        admit_and_wait(session, admission("terminal", limit, stops=stops))
         first = tick(session, engine)
         assert [data["delta"] for _, data in text_events(first)] == ["a"]
         output = first
@@ -282,7 +282,7 @@ def test_terminal_paths_flush_residual_and_stops_still_parse_every_step(
         assert "".join(data["delta"] for _, data in text_events(output)) == expected
         assert output[-1][1]["data"]["reason"] == reason
         assert_scores(output, recipe.ids[:consumed])
-        assert runner.released and session.active_count == 0
+        assert runner.released
         assert not engine.has_work() and not engine.poisoned
 
 
@@ -295,10 +295,10 @@ def test_intervals_belong_to_each_request_and_cancel_discards_only_its_pending_o
             output.extend(step)
             return text_events(step)
 
-        session.admit(admission("first", 6))
+        admit_and_wait(session, admission("first", 6))
         assert [request_id for request_id, _ in next_text()] == ["first"]
         assert next_text() == []
-        session.admit(admission("second", 6))
+        admit_and_wait(session, admission("second", 6))
         assert [(name, data["delta"]) for name, data in next_text()] == [
             ("second", "a")
         ]
@@ -307,8 +307,8 @@ def test_intervals_belong_to_each_request_and_cancel_discards_only_its_pending_o
         assert [(name, data["delta"]) for name, data in next_text()] == [
             ("first", "bcd")
         ]
-        session.cancel(["second"])
-        assert session.active_count == 1 and runner.released
+        session.admit(ingress(canceled=["second"]))
+        assert len(runner.released) == 1
         remaining = []
         while engine.has_work():
             remaining.extend(tick(session, engine))
@@ -317,7 +317,7 @@ def test_intervals_belong_to_each_request_and_cancel_discards_only_its_pending_o
         assert [(name, data["delta"]) for name, data in text_events(remaining)] == [
             ("first", "ef")
         ]
-        assert session.active_count == 0
+        assert remaining[-1][1]["type"] == "finished"
         assert_scores([event for event in output if event[0] == "first"], recipe.ids)
         assert_scores(
             [event for event in output if event[0] == "second"], recipe.ids[:1]

@@ -3,8 +3,12 @@ use resin_core::engine::{
     SchedulerConfig, Submission, TokenRows,
 };
 use resin_core::resources::kv::{KvGroupFamily, KvGroupLayout, KvLayout, KvRetention};
+use resin_core::resources::paged_kv::{
+    PrefixKey, PrefixStorage, PrefixStorageGroup, PrefixStorageOperation, PrefixStoragePolicy,
+    StorageOp,
+};
 use std::collections::VecDeque;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroUsize};
 
 #[derive(Default)]
 struct Model {
@@ -13,6 +17,7 @@ struct Model {
     released: Vec<u64>,
     release_fails: bool,
     report_checkpoints: bool,
+    interior_checkpoints: bool,
     checkpoints: Vec<u64>,
 }
 impl Runner<&'static str> for Model {
@@ -27,7 +32,7 @@ impl Runner<&'static str> for Model {
         if self.report_checkpoints
             && let Ok(rows) = &output
         {
-            for group in &plan.cache_groups {
+            for group in plan.cache_groups.iter() {
                 if let Some(state) = &group.state {
                     for slot in &state.checkpoint_slots {
                         let row = slot.row as usize;
@@ -39,7 +44,10 @@ impl Runner<&'static str> for Model {
                             } else {
                                 0
                             };
-                        if valid == slot.prefix_length
+                        if (valid == slot.prefix_length
+                            || (self.interior_checkpoints
+                                && plan.context_lengths[row] < slot.prefix_length
+                                && slot.prefix_length <= valid))
                             && !self.checkpoints.contains(&slot.reservation_id)
                         {
                             self.checkpoints.push(slot.reservation_id);
@@ -214,6 +222,7 @@ fn check_stopped_speculative_prefix(stop_token: bool) {
                 true,
             )
             .unwrap();
+            engine.set_prefix_cache_policy(2, 0).unwrap();
             let mut model = Model {
                 report_checkpoints: true,
                 ..Default::default()
@@ -296,6 +305,162 @@ fn output_limit_inside_speculative_block_does_not_publish_intermediate_state() {
     check_stopped_speculative_prefix(false);
 }
 
+fn state_tracking_engine() -> EngineCore<&'static str> {
+    EngineCore::new(
+        RunnerConfig {
+            cache_layout: Some(
+                KvLayout::new(
+                    128,
+                    vec![
+                        KvGroupLayout::new(128, 1, KvRetention::FullContext).unwrap(),
+                        KvGroupLayout::new_with_family(
+                            128,
+                            1,
+                            KvRetention::FullContext,
+                            KvGroupFamily::State,
+                        )
+                        .unwrap(),
+                        KvGroupLayout::new(
+                            128,
+                            1,
+                            KvRetention::SlidingWindow {
+                                tokens: NonZeroU32::new(1279).unwrap(),
+                            },
+                        )
+                        .unwrap()
+                        .with_read_window_tokens(256)
+                        .unwrap(),
+                    ],
+                )
+                .unwrap(),
+            ),
+            continuation_prefill: true,
+            max_accepted_per_step: 8,
+            ..Default::default()
+        },
+        4,
+        4096,
+        SchedulerConfig {
+            prefill_chunk_size: NonZeroU32::new(1024).unwrap(),
+            ..Default::default()
+        },
+        true,
+    )
+    .unwrap()
+}
+
+#[test]
+fn default_state_tracking_caches_only_visible_256_token_prefixes() {
+    for (stop, limit, expected) in [
+        (None, 9, 256),
+        (Some(255), 40, 0),
+        (Some(256), 40, 256),
+        (None, 3, 0),
+        (None, 4, 256),
+    ] {
+        let mut engine = state_tracking_engine();
+        let mut model = Model {
+            report_checkpoints: true,
+            interior_checkpoints: true,
+            ..Default::default()
+        };
+        let prompt: Vec<_> = (0..253).collect();
+        let mut submission = input(prompt.clone(), limit);
+        submission.stop_token_ids = stop.into_iter().collect();
+        let request = engine.submit(submission).unwrap();
+        engine.step(&mut model).unwrap();
+        assert_eq!(engine.prefix_cache_stats().unwrap().0, 0);
+        // Verification materializes prefix256 inside its accepted253..261 span.
+        model.outputs.push_back(Ok(vec![(254..262).collect()]));
+        engine.step(&mut model).unwrap();
+        assert_eq!(model.checkpoints.len(), 1);
+        let mut continuation = prompt;
+        continuation.extend(request.take_result().unwrap());
+        continuation.push(999);
+        let resumed = engine.submit(input(continuation, 1)).unwrap();
+        assert_eq!(
+            resumed.cached_tokens(),
+            expected,
+            "stop={stop:?}, limit={limit}"
+        );
+        engine.close(&mut model).unwrap();
+        assert_eq!(engine.cache_free_parent_count(), Some(128));
+    }
+}
+
+#[test]
+fn terminal_overlap_keeps_its_authenticated_interior_state_checkpoint() {
+    let mut engine = state_tracking_engine();
+    let mut model = Model {
+        report_checkpoints: true,
+        interior_checkpoints: true,
+        ..Default::default()
+    };
+    let prompt: Vec<_> = (0..253).collect();
+    let mut submission = input(prompt.clone(), 40);
+    submission.stop_token_ids = vec![256];
+    let request = engine.submit(submission).unwrap();
+    engine.step(&mut model).unwrap();
+    let plan = engine
+        .prepare_overlap_step(&mut model, None)
+        .unwrap()
+        .unwrap();
+    assert!(engine.retain_continuation(&plan));
+    let successor = engine.continuation_plan().unwrap().unwrap();
+    model.outputs.push_back(Ok(vec![(254..262).collect()]));
+    let output = model.forward(plan).unwrap();
+    assert_eq!(model.checkpoints.len(), 1);
+    engine
+        .complete_continuing_step_with(&mut model, Ok(output.view()), Ok)
+        .unwrap();
+    assert!(request.done());
+    assert_eq!(engine.prefix_cache_stats().unwrap().0, 0);
+    // The already-launched successor must drain before checkpoint ownership moves.
+    let output = model.forward(successor).unwrap();
+    assert!(model.checkpoints.is_empty());
+    engine
+        .complete_step_with(&mut model, Ok(output.view()), Ok)
+        .unwrap();
+    let mut continuation = prompt;
+    continuation.extend(request.take_result().unwrap());
+    let resumed = engine.submit(input(continuation, 1)).unwrap();
+    assert_eq!(resumed.cached_tokens(), 256);
+    engine.close(&mut model).unwrap();
+    assert_eq!(engine.cache_free_parent_count(), Some(128));
+}
+
+#[test]
+fn shared_state_boundary_is_recomputed_once_then_retained() {
+    let mut engine = state_tracking_engine();
+    let mut model = Model {
+        report_checkpoints: true,
+        ..Default::default()
+    };
+    let original: Vec<_> = (0..900).collect();
+    let seed = engine.submit(input(original.clone(), 1)).unwrap();
+    while engine.has_work() {
+        engine.step(&mut model).unwrap();
+    }
+    seed.take_result().unwrap();
+    assert_eq!(engine.prefix_cache_stats().unwrap().0, 1);
+    for (tail, expected) in [(1000, 0), (2000, 512)] {
+        let mut prompt = original[..512].to_vec();
+        prompt.extend(vec![tail; 388]);
+        let request = engine.submit(input(prompt, 1)).unwrap();
+        assert_eq!(request.cached_tokens(), expected);
+        let before = model.plans.len();
+        while engine.has_work() {
+            engine.step(&mut model).unwrap();
+        }
+        if expected == 0 {
+            assert_eq!(model.plans[before].token_ids.len(), 512);
+        }
+        request.take_result().unwrap();
+    }
+    engine.clear_prefix_cache().unwrap();
+    assert_eq!(engine.cache_free_parent_count(), Some(128));
+}
+
 #[test]
 fn growing_prefix_identity_keeps_media_namespace_and_accepted_decode_suffix() {
     let mut engine = EngineCore::new(
@@ -317,6 +482,7 @@ fn growing_prefix_identity_keeps_media_namespace_and_accepted_decode_suffix() {
         true,
     )
     .unwrap();
+    engine.set_prefix_cache_policy(256, 2).unwrap();
     let mut model = Model::default();
     let mut seed = input(vec![10, 11, 12], 6);
     seed.cache_key = Some(vec![100, 101, 102]);
@@ -688,7 +854,7 @@ fn a_panicking_payload_clone_restores_the_cohort_and_releases_its_cache_access()
     impl Runner<Payload> for NativeModel {
         fn forward(&mut self, plan: ExecutionPlan<Payload>) -> Result<OwnedTokenRows, Error> {
             self.calls += 1;
-            self.ids = plan.sequence_ids;
+            self.ids = plan.sequence_ids.clone();
             let indptr = (0..=plan.payloads.len() as u32).collect();
             OwnedTokenRows::new(
                 plan.payloads
@@ -1007,8 +1173,9 @@ fn drained_continuation_prefix_includes_previously_accepted_output() {
     tokens[32] = 999; // Change a token accepted during the overlapping step.
     let mut wrong_tokens = input(tokens, 1);
     wrong_tokens.cache_salt = Some("session".into());
-    // The earlier prompt checkpoint is reusable, but the 36-token suffix is not.
-    assert_eq!(engine.submit(wrong_tokens).unwrap().cached_tokens(), 28);
+    // The old rolling prompt checkpoint was discarded. The newly detected
+    // shared boundary will be recomputed by this request.
+    assert_eq!(engine.submit(wrong_tokens).unwrap().cached_tokens(), 0);
     engine.close(&mut model).unwrap();
     assert_eq!(request.take_result().unwrap(), [2, 3, 4, 5, 6, 7]);
 }
@@ -1029,10 +1196,16 @@ fn cross_page_continuation_reserves_pages_and_updates_physical_append_addresses(
         .unwrap()
         .unwrap();
     assert_eq!(plan.context_lengths, [31, 32]);
-    assert!(engine.retain_continuation(&plan));
+    let mut altered = plan.clone();
+    altered.batch.cache_groups = Default::default();
+    assert!(engine.retain_continuation(&altered));
     let next = engine.continuation_plan().unwrap().unwrap();
     assert_eq!(next.context_lengths, [35, 36]);
-    for (old, new) in plan.cache_groups.iter().zip(&next.cache_groups) {
+    assert!(engine.continuation_plan().unwrap().is_none());
+    assert_eq!(plan.sequence_ids, next.sequence_ids);
+    assert_eq!(plan.token_indptr, next.token_indptr);
+    for (old, new) in plan.cache_groups.iter().zip(next.cache_groups.iter()) {
+        assert!(std::sync::Arc::ptr_eq(&old.blocks, &new.blocks));
         assert_eq!(old.block_indptr, new.block_indptr);
         assert_eq!(old.block_slab_ids, new.block_slab_ids);
         assert_eq!(old.block_slotnums, new.block_slotnums);
@@ -1412,7 +1585,12 @@ fn hybrid_reservation_crosses_history_and_window_pages_without_rotating_state() 
     assert!(engine.retain_continuation(&plan));
     let next = engine.continuation_plan().unwrap().unwrap();
     assert_eq!(next.context_lengths, [130]);
-    for (index, (old, new)) in plan.cache_groups.iter().zip(&next.cache_groups).enumerate() {
+    for (index, (old, new)) in plan
+        .cache_groups
+        .iter()
+        .zip(next.cache_groups.iter())
+        .enumerate()
+    {
         assert_eq!(old.block_indptr, new.block_indptr);
         assert_eq!(old.block_slab_ids, new.block_slab_ids);
         assert_eq!(old.block_slotnums, new.block_slotnums);
@@ -1749,6 +1927,28 @@ fn bounded_reservation_engine(capacity: u32, context: u32) -> EngineCore<&'stati
         false,
     )
     .unwrap()
+}
+
+#[test]
+fn cache_exhaustion_fails_only_the_request_and_releases_its_pages() {
+    let mut engine = bounded_reservation_engine(1, 128);
+    let mut model = Model::default();
+    let oversized = engine.submit(input(vec![1; 4], 2)).unwrap();
+    let short = engine.submit(input(vec![3], 1)).unwrap();
+    assert_eq!(engine.step(&mut model).unwrap().len(), 1);
+    assert_eq!(engine.cache_free_parent_count(), Some(0));
+    assert!(engine.step(&mut model).unwrap().is_empty());
+    assert!(oversized.done());
+    assert!(!oversized.cancelled());
+    let error = oversized.take_result().unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Memory);
+    assert!(error.to_string().contains("not enough KV cache"));
+    assert_eq!(model.released, [oversized.id()]);
+    assert_eq!(engine.cache_free_parent_count(), Some(1));
+
+    assert_eq!(engine.step(&mut model).unwrap().len(), 1);
+    assert_eq!(short.take_result().unwrap(), [4]);
+    assert_eq!(engine.cache_free_parent_count(), Some(1));
 }
 
 #[test]
@@ -2436,6 +2636,7 @@ fn failed_prefill_growth_releases_unadmitted_pages_before_retrying_running_work(
         true,
     )
     .unwrap();
+    engine.set_prefix_cache_policy(256, 1).unwrap();
     let mut model = Model::default();
     let warm = engine.submit(input(vec![10, 11], 1)).unwrap();
     for _ in 0..2 {
@@ -2779,16 +2980,14 @@ fn a_new_arrival_the_pool_can_hold_drains_the_continuation() {
         .unwrap()
         .unwrap();
     assert!(engine.retain_continuation(&plan));
-    engine.continuation_plan().unwrap().unwrap();
+    // Populate the cached lease-readiness flag before a new request arrives so
+    // `has_continuation` must re-check admission outside the `OnceLock`.
+    assert!(engine.has_continuation());
     engine.submit(input(vec![5; 8], 2)).unwrap();
     assert!(!engine.has_continuation());
     assert!(engine.continuation_plan().unwrap().is_none());
     engine
-        .complete_continuing_step_with(&mut model, TokenRows::new(&[3], &[0, 1]), Ok)
-        .unwrap();
-    assert!(!engine.has_continuation());
-    engine
-        .complete_step_with(&mut model, TokenRows::new(&[4], &[0, 1]), Ok)
+        .complete_step_with(&mut model, TokenRows::new(&[3], &[0, 1]), Ok)
         .unwrap();
 }
 
@@ -2802,12 +3001,16 @@ fn a_new_arrival_the_pool_cannot_hold_leaves_the_continuation_in_place() {
     assert!(engine.retain_continuation(&plan));
     engine.continuation_plan().unwrap().unwrap();
     engine.submit(input(vec![6; 28], 2)).unwrap();
-    assert!(engine.has_continuation());
     engine
         .complete_continuing_step_with(&mut model, TokenRows::new(&[3], &[0, 1]), Ok)
         .unwrap();
+    assert!(engine.has_continuation());
+    assert!(engine.continuation_plan().unwrap().is_some());
     engine
-        .complete_step_with(&mut model, TokenRows::new(&[4], &[0, 1]), Ok)
+        .complete_continuing_step_with(&mut model, TokenRows::new(&[4], &[0, 1]), Ok)
+        .unwrap();
+    engine
+        .complete_step_with(&mut model, TokenRows::new(&[5], &[0, 1]), Ok)
         .unwrap();
 }
 
@@ -3274,29 +3477,79 @@ fn waiting_miss_retracts_an_idle_prefix_holder_and_leaves_running_work_alone() {
     assert_eq!(decoder.take_result().unwrap().len(), 10);
 }
 
+#[derive(Debug)]
+struct PendingStorageOp;
+
+impl PrefixStorageOperation for PendingStorageOp {
+    fn poll(&mut self, _wait: bool) -> Option<u32> {
+        None
+    }
+}
+
+#[derive(Debug)]
+struct PendingStorage;
+
+impl PrefixStorage for PendingStorage {
+    fn lookup(&mut self, _key: &PrefixKey<'_>, _checkpoint_alignment: u32) -> StorageOp {
+        Box::new(PendingStorageOp)
+    }
+
+    fn transfer(
+        &mut self,
+        _key: &PrefixKey<'_>,
+        _groups: &[PrefixStorageGroup],
+        _load: bool,
+    ) -> StorageOp {
+        Box::new(PendingStorageOp)
+    }
+}
+
 #[test]
 fn capacity_failure_is_reported_by_the_cohort_preflight_without_partial_growth() {
     let mut engine = pressure_engine(6, 2, 0.0, false);
     let mut model = Model::default();
     let request = engine.submit(input(vec![1; 8], 40)).unwrap();
-    let error = loop {
-        let free = engine.cache_free_parent_count();
-        match engine.prepare_step(&mut model, None) {
-            Ok(Some(plan)) => complete_with_next_tokens(&mut engine, &mut model, &plan),
-            Ok(None) => panic!("work remains"),
-            Err(error) => {
-                assert_eq!(engine.cache_free_parent_count(), free);
-                break error;
-            }
-        }
-    };
+    while let Some(plan) = engine.prepare_step(&mut model, None).unwrap() {
+        complete_with_next_tokens(&mut engine, &mut model, &plan);
+    }
+    assert!(request.done());
+    assert_eq!(engine.cache_free_parent_count(), Some(6));
+    let error = request.take_result().unwrap_err();
     assert_eq!(error.kind, ErrorKind::Memory);
     let message = error.to_string();
     assert!(
-        message.contains("lacks capacity for the scheduled batch"),
+        message.contains("not enough KV cache")
+            && message.contains("lacks capacity for the scheduled batch"),
         "{message}"
     );
-    assert!(!request.done());
+}
+
+#[test]
+fn cohort_preflight_avoids_partial_row_growth_when_storage_is_pending() {
+    let mut engine = pressure_engine(3, 4, 0.0, true);
+    let mut model = Model::default();
+    let first = engine.submit(input(vec![1; 4], 4)).unwrap();
+    let second = engine.submit(input(vec![2; 4], 4)).unwrap();
+    let plan = engine.prepare_step(&mut model, None).unwrap().unwrap();
+    assert_eq!(plan.sequence_ids.len(), 2);
+    complete_with_next_tokens(&mut engine, &mut model, &plan);
+    assert_eq!(engine.cache_free_parent_count(), Some(1));
+
+    engine
+        .set_prefix_storage(
+            Box::new(PendingStorage),
+            NonZeroUsize::new(1).unwrap(),
+            PrefixStoragePolicy::WriteThrough,
+        )
+        .unwrap();
+    let _waiting = engine.submit(input(vec![3; 5], 2)).unwrap();
+
+    // Both running rows need +1 page while only 1 page is free. The cohort
+    // preflight must fail before growing the first row so returning Ok(None)
+    // while storage is pending does not leak a page onto it.
+    assert!(engine.prepare_step(&mut model, None).unwrap().is_none());
+    assert_eq!(engine.cache_free_parent_count(), Some(1));
+    assert!(!first.done() && !second.done());
 }
 
 /// Prints how many decode steps overlap for a saturated 8k-prompt, 1k-output

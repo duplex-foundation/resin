@@ -60,11 +60,9 @@ def _attention(fa4, query, keys, values, batch, *, sliding):
 
 
 def _rank(rank, rendezvous):
-    from flash_attn.cute import flash_attn_varlen_func
+    from resin_models_cuda.gpt_oss.cuda import _load_fa4
 
-    from resin_models_cuda.gpt_oss.cuda import _register_empty_fa4_aux_data
-
-    _register_empty_fa4_aux_data()
+    flash_attn_varlen_func = _load_fa4()
     faulthandler.dump_traceback_later(120, repeat=True)
     torch.cuda.set_device(rank)
     device = torch.device(f"cuda:{rank}")
@@ -119,9 +117,6 @@ def _rank(rank, rendezvous):
             cache_lengths = tuple(a + b for a, b in zip(lengths, prefixes, strict=True))
             batch = DeviceAttentionBatch(
                 BatchPhase.PREFILL,
-                torch.arange(total, device=device),
-                torch.arange(rows, device=device),
-                torch.tensor([end - 1 for end in offsets[1:]], device=device),
                 torch.tensor(offsets, device=device, dtype=torch.int32),
                 max(lengths),
                 (

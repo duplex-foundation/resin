@@ -1,10 +1,9 @@
 # Private Metal cache storage
 
 `CacheStorage` owns one MLX-allocated buffer for an Engine cache arena. It is a
-mutable inference resource, rather than an immutable tensor value. BF16 and
-FP32 storage are supported; writes copy their raw bits without floating-point
-conversion. The Qwen adapter converts checkpoint values to the arena's BF16
-storage format before writing.
+mutable inference resource. Its dimensions describe a contiguous `uint8` array.
+The model selects the representation of each KV or state payload. Writes copy
+the raw bytes of the supplied array, preserving its bit patterns.
 
 ## Ordering contract
 
@@ -24,19 +23,14 @@ precede mutation. Old read views must never escape as immutable values or be
 reused after advancing the epoch. The Engine retains its writer lease across
 continuations and drains writes before releasing or reassigning cache ownership.
 
-`snapshot(epoch)` returns an independent, immutable copy of the entire arena.
-The native wrapper copies raw integer words with MLX, records the copy as a
-pending reader, and passes it to the next writer through `after=`. The pending
-list clears after successful write construction. A snapshot created
-before a write therefore preserves the earlier contents even if it has not
-yet been evaluated. Calling `snapshot` with an old epoch after later writes have
-already been issued cannot recover historical contents. Snapshots are explicit
-debug or inspection operations; metadata queries do not allocate copies.
+`CacheArena.snapshot()` makes an immutable copy for inspection. The arena
+copies raw integer words to preserve NaN payloads and adds the copy to the
+same reader list as attention. Subsequent writes wait for pending reads.
 
-`scatter_rows` treats the arena as rows of `shape[-1]` elements. Indices must be
-rank-one `int32` or `int64`, and valid target rows must be unique. Negative and
-out-of-range device indices are ignored by guards. `write_slice` addresses a
-contiguous flat interval, checked on the host. Both accept strided updates by
+`scatter_rows(..., row_bytes=n)` copies `n` bytes per input row to byte address
+`row_index * n`. Indices must be rank-one `int32` or `int64`, and valid target
+rows must be unique. Negative and out-of-range device indices are ignored by
+guards. `write_slice` takes a flat byte offset, checked on the host. Both accept strided updates by
 constructing a lazy contiguous input; neither evaluates inputs on the CPU.
 
 ## GPU lifetime and synchronization
@@ -57,7 +51,7 @@ Each submitted cache operation also retains the arena's `Data` in a Metal
 command-buffer completion handler. This keeps the allocation alive while GPU
 commands use it, even if Python objects or graph nodes have been released.
 `buffer_identity` reports the actual Metal buffer identity without evaluating an
-array; `allocation_count` counts arena allocations, excluding tokens and copies.
+array.
 
 The cache constructor evaluates both the arena and initial epoch before handing
 them to a serving actor. Subsequent operations select the calling thread's
@@ -78,9 +72,9 @@ and column; both axes fit uint32 because MLX dimensions are int32. Other
 dispatches above 1,048,576 elements use a bounded two-dimensional grid and guard
 the padded tail. Shape and byte counts are checked for `size_t` overflow;
 allocation remains subject to Metal's buffer and memory limits. Construction
-warms three fixed pipelines for the owner's byte width: slice and row scatter
-with each index width. Batch size, context length and runtime addresses do not
-select new cache pipelines.
+warms fixed pipelines for aligned 32-bit copies and byte copies, including both
+row index widths. A write uses the word path only when its source, destination
+and payload length support it.
 
 ## Build and scope
 

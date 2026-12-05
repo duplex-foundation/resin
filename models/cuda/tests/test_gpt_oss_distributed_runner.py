@@ -2,15 +2,15 @@ from __future__ import annotations
 
 from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
-from typing import Any, NoReturn
+from typing import NoReturn
 
 import numpy as np
 import pytest
 import torch
 
+import resin_models_cuda.gpt_oss.cuda as implementation
 from resin import BatchPhase, BatchPlan, ForwardOutput, Parallelism, SamplingParams
 from resin.backend.cuda.graphs import CudaGraphMode
-from resin.backend.cuda.parallel import TensorParallelContext
 from resin.backend.cuda.runner import CudaRunner
 from resin.backend.cuda.sampling import FusedSampler
 from resin.backend.distributed import StepContext
@@ -53,13 +53,11 @@ class _Guard(nullcontext):
 
 
 def _runner(monkeypatch, groups):
-    import resin_models_cuda.gpt_oss.cuda as implementation
-
     runner = GptOssCudaRunner.__new__(GptOssCudaRunner)
     runner.parallel_groups = groups
-    runner.tensor_parallel = TensorParallelContext()
     runner.device = torch.device("cpu")
     runner.hidden_size = 32
+    runner.vocab_size = 32
     setattr(runner, "cache_layout", object())
     runner.cuda_graph_prefill = "disabled"
     runner.cuda_graph_decode = "disabled"
@@ -97,39 +95,31 @@ def _runner(monkeypatch, groups):
         ),
     )
 
-    def batches(plan, cache_layout):
+    def build_batch(plan, cache_layout):
         assert cache_layout is runner.cache_layout
         lowered.append(plan)
         batch = SimpleNamespace(
-            token_indices=torch.arange(len(plan.token_ids)),
-            sequence_indices=tuple(range(plan.num_sequences)),
-            last_token_indices=torch.tensor(plan.token_indptr[1:].astype(np.int64) - 1),
             phase=plan.phase,
             query_lengths=tuple(np.diff(plan.token_indptr)),
-            group=lambda name: SimpleNamespace(
-                width=1 if name == "full" else runner.window_table_width
+            groups=(
+                SimpleNamespace(width=1),
+                SimpleNamespace(width=runner.window_table_width),
             ),
         )
-        return ((batch,), None) if plan.phase == BatchPhase.PREFILL else ((), batch)
+        return batch
 
-    def tensorize(host, staging, prefix):
-        tensorized.append(prefix)
-        return SimpleNamespace(
-            token_indices=host.token_indices,
-            sequence_indices=torch.tensor(host.sequence_indices),
-            last_token_indices=host.last_token_indices,
-        )
+    def tensorize(host, staging):
+        tensorized.append(host.phase)
+        return host
 
-    def forward(
-        token_ids, positions, batch, *, context_parallel=None, full_hidden=False
-    ):
+    def forward(token_ids, positions, batch, *, context_parallel=None):
         calls.append(("batch", len(token_ids), positions.tolist()))
         return torch.nn.functional.one_hot(
-            token_ids if full_hidden else token_ids[batch.last_token_indices],
+            token_ids,
             num_classes=runner.hidden_size,
         ).bfloat16()
 
-    monkeypatch.setattr(implementation, "build_attention_batches", batches)
+    monkeypatch.setattr(implementation, "build_attention_batch", build_batch)
     monkeypatch.setattr(
         implementation,
         "TensorStager",
@@ -139,7 +129,7 @@ def _runner(monkeypatch, groups):
             )
         ),
     )
-    setattr(runner, "_tensorize", tensorize)
+    monkeypatch.setattr(implementation, "stage_paged_attention_batch", tensorize)
     setattr(runner, "_forward_batch", forward)
     return runner
 
@@ -201,9 +191,7 @@ def test_distributed_forward_packs_unequal_replica_rows_once(monkeypatch, phase)
             plan, _context(groups, phase, sizes, plan)
         ).token_ids.tolist() == ([4, 6] if rank == 0 else [9])
         assert runner.calls == [("batch", len(plan.token_ids), plan.positions.tolist())]
-        assert runner.tensorized == [
-            "prefill.0" if phase == BatchPhase.PREFILL else "decode"
-        ]
+        assert runner.tensorized == [phase]
         assert groups.broadcasts == []
         assert runner.lowered == [plan]
 
@@ -241,7 +229,7 @@ def test_worker_prepared_attention_is_reused_for_every_execution_path(
         raise AssertionError("worker-prepared host metadata must be reused")
 
     monkeypatch.setattr(runner, "validate_distributed", repeated)
-    monkeypatch.setattr(runner, "_attention_batches", repeated)
+    monkeypatch.setattr(implementation, "build_attention_batch", repeated)
     replayed = []
     if captured:
         monkeypatch.setattr(
@@ -249,14 +237,11 @@ def test_worker_prepared_attention_is_reused_for_every_execution_path(
         )
 
         def replay(plan_arg, host, *, shape):
-            assert plan_arg is plan and host is prepared[1]
+            assert plan_arg is plan and host is prepared
             replayed.append(shape)
             return token_output([9])
 
         monkeypatch.setattr(runner, "_graph_forward", replay)
-        monkeypatch.setattr(
-            runner, "_decode_graph_capture_inputs", lambda shape: {"ep_valid_rows": 2}
-        )
 
         def empty_replay(mode, shape, inputs):
             assert mode == "decode" and inputs["ep_valid_rows"] == 0
@@ -272,11 +257,7 @@ def test_worker_prepared_attention_is_reused_for_every_execution_path(
         assert output.token_ids.tolist() == [9]
     assert runner.lowered == ([] if idle else [plan])
     assert replayed == ([(2, 1)] if captured else [])
-    assert runner.tensorized == (
-        []
-        if idle or captured
-        else ["prefill.0" if phase == BatchPhase.PREFILL else "decode"]
-    )
+    assert runner.tensorized == ([] if idle or captured else [phase])
 
 
 def test_distributed_prefill_scores_all_predecessors_from_one_forward(monkeypatch):
@@ -416,27 +397,6 @@ def test_missing_graph_capture_is_rejected_in_worker_readiness_validation(
 
 
 @pytest.mark.parametrize(
-    ("parallelism", "options", "message"),
-    [
-        (
-            Parallelism(world_size=2, ep=2),
-            {"tensor_parallel": TensorParallelContext()},
-            "either",
-        ),
-    ],
-)
-def test_unsupported_distributed_preparation_fails_before_cuda(
-    parallelism, options, message
-):
-    kwargs: dict[str, Any] = dict(
-        cuda_graph_prefill="disabled", cuda_graph_decode="disabled"
-    )
-    kwargs.update(options)
-    with pytest.raises(ValueError, match=message):
-        GptOssCudaRunner(device="cuda", parallel_groups=_groups(parallelism), **kwargs)
-
-
-@pytest.mark.parametrize(
     "parallelism",
     [
         Parallelism(world_size=2, ep=2, cp=2),
@@ -446,8 +406,6 @@ def test_unsupported_distributed_preparation_fails_before_cuda(
     ],
 )
 def test_distributed_graph_policies_pass_topology_preparation(monkeypatch, parallelism):
-    import resin_models_cuda.gpt_oss.cuda as implementation
-
     class CudaEntry(Exception):
         pass
 
@@ -461,7 +419,6 @@ def test_distributed_graph_policies_pass_topology_preparation(monkeypatch, paral
         GptOssCudaRunner(
             device="cuda",
             parallel_groups=_groups(parallelism),
-            kernel_attention=lambda *args: None,
         )
 
 
@@ -500,15 +457,14 @@ def test_idle_graph_replica_rejoins_with_zero_valid_expert_rows(monkeypatch):
     runner = _runner(monkeypatch, groups)
     replayed = []
     runner._select_distributed_cuda_graph = lambda *args, **kwargs: (2, 1)
-    runner._decode_graph_capture_inputs = lambda shape: {
-        "shape": shape,
-        "ep_valid_rows": shape[0],
-    }
     runner._run_cuda_graph = lambda mode, shape, inputs: replayed.append(inputs)
     idle = _context(groups, BatchPhase.DECODE, ((0, 0), (2, 2)), None)
 
     assert runner.forward_distributed(None, idle) is None
-    assert replayed == [{"shape": (2, 1), "ep_valid_rows": 0}]
+    assert len(replayed) == 1
+    assert replayed[0]["ep_valid_rows"] == 0
+    assert replayed[0]["full_page_table"].tolist() == [[0], [0]]
+    assert replayed[0]["full_append_slots"].tolist() == [0, 1]
     assert runner.calls == runner.tensorized == []
 
     plan = BatchPlan(
@@ -556,14 +512,12 @@ def _decode_host(runner, plan):
     rows = plan.num_sequences
     return AttentionBatch(
         phase=BatchPhase.DECODE,
-        token_indices=np.arange(rows, dtype=np.int64),
-        sequence_indices=tuple(range(rows)),
         query_lengths=(1,) * rows,
         groups=tuple(
             AttentionGroup(
                 name=name,
                 width=width,
-                page_table=np.ones(rows * width, dtype=np.uint64),
+                pages=tuple(np.ones(width, dtype=np.uint64) for _ in range(rows)),
                 lengths=tuple(int(value) + 1 for value in plan.context_lengths),
                 append_slots=np.arange(rows, dtype=np.int64),
             )
@@ -618,7 +572,12 @@ def test_decode_graph_retains_logits_and_stages_active_row_count(monkeypatch):
     assert output.logprobs.tolist() == pytest.approx([expected[0, 1], expected[1, 2]])
     assert len(replayed) == 1
     assert replayed[0][2]["ep_valid_rows"] == 2
-    assert replayed[0][2]["full_page_table"].tolist() == [1, 1, 1, 1, 0, 0, 0, 0]
+    assert replayed[0][2]["full_page_table"].tolist() == [
+        [1, 1],
+        [1, 1],
+        [0, 0],
+        [0, 0],
+    ]
     assert runner._graph_logits[shape] is logits
 
 
@@ -642,7 +601,6 @@ def test_decode_capture_wraps_experts_and_replica_sampling_broadcast(monkeypatch
     step = runner._new_decode_graph_step((2, 1))
     step.inputs["token_ids"].copy_(torch.tensor([4, 6]))
     step.inputs["positions"].copy_(torch.tensor([3, 5]))
-    step.inputs["sequence_indices"].copy_(torch.arange(2))
     step.inputs["ep_valid_rows"].fill_(1)
 
     step.launch()

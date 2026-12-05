@@ -16,7 +16,7 @@ import jax.numpy as jnp  # noqa: E402
 from jax.sharding import NamedSharding  # noqa: E402
 from jax.sharding import PartitionSpec as P  # noqa: E402
 
-from resin import CacheRetention, Engine, SamplingParams, SchedulerConfig  # noqa: E402
+from resin import CacheRetention, Engine, Media, SamplingParams, SchedulerConfig  # noqa: E402
 from resin.backend.tpu import runner as runner_module  # noqa: E402
 from resin.backend.tpu.arena import KvCacheSpec  # noqa: E402
 from resin.backend.tpu.attention import paged_attention, quantize_kv  # noqa: E402
@@ -464,6 +464,19 @@ class TestTpuRunner:
             sampling_params=SamplingParams(temperature=0.0, max_output_tokens=1),
         )
         with pytest.raises(ValueError, match="out of range"):
+            engine.step()
+        assert not engine.poisoned
+        engine.cancel(lease)
+        while engine.has_work():
+            engine.step()
+
+        media = (Media((0, 1), image=np.zeros((2, 2, 3), dtype=np.float32)),)
+        lease = engine.submit(
+            [1, 2],
+            media=media,
+            sampling_params=SamplingParams(temperature=0.0, max_output_tokens=1),
+        )
+        with pytest.raises(ValueError, match="does not accept media"):
             engine.step()
         assert not engine.poisoned
         engine.cancel(lease)

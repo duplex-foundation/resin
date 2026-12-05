@@ -118,9 +118,9 @@ than distributed communication, cache mapping, or graph execution.
 The dedicated dense-parallel checkpoint validator has been retired. Raw
 checkpoint and control records remain under `artifacts/cuda-model-improvements/`
 as historical evidence. Current performance runs use `scripts/bench.py` with
-`--model gemma4` or `--model qwen3_5` and explicit topology options; local speculative
-Gemma runs also need `--assistant-checkpoint`. The regular tests retain
-distributed transport, cache, and model contracts.
+`--model gemma4-31b` or `--model qwen38-27b` and explicit topology options.
+Local speculative Gemma runs also need `--assistant-checkpoint`. The regular
+tests retain distributed transport, cache, and model contracts.
 
 ## CUDA graphs across ranks
 
@@ -370,8 +370,9 @@ Successful step commands do not use pickle or object collectives. Media buffers
 and JSON request descriptors are sent only on registration, never on repeated
 decode steps. Request policy and media stay unchanged until release. Distributed
 sampling `extra` values must be JSON data, and distributed media must use Resin's
-native payloads. Local execution accepts custom Python `MediaInput`
-implementations with the same required cache identity and token-span fields.
+native `Media` objects. Each object carries immutable image, video or audio
+buffers, prompt spans and content identity. Local and distributed submission use
+the same `token_ids=rendered.token_ids, media=rendered.media` arguments.
 
 ## Model callback
 
@@ -425,11 +426,8 @@ The GPT-OSS 120B HTTP deployment constructs
 `Parallelism(world_size=2, attn_tp=2)` and passes `parallel_groups=` to its
 runner. Attention TP and expert TP both equal two, and its distributed callback
 uses the same coordinated validation and execution path as composed layouts.
-The separate TP server wrapper/follower loop has been removed. Model-level
-`tensor_parallel=` contexts remain available for diagnostic callers; they are
-mutually exclusive with `parallel_groups=`. DeepSeek's single KV head still
-requires `attn_tp=1`, and the retired query-head-only TP HTTP route fails before
-loading a model.
+Direct callers also pass `parallel_groups=` to run GPT-OSS with tensor
+parallelism. DeepSeek's single KV head requires `attn_tp=1`.
 
 ## Process integration
 

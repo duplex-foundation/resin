@@ -88,7 +88,6 @@ def _runner(model, checkpoint, *, device, groups, cases, options, context_capaci
         decode_batch_sizes=batches,
         expert_backend=options.get("expert_backend"),
         profile_graph_phases=options.get("profile_graph_phases", False),
-        fast_allreduce=options.get("fast_allreduce", False),
         assistant_checkpoint=options.get("assistant_checkpoint"),
         workload=options.get("workload"),
     )
@@ -440,7 +439,6 @@ def _rank(
         "load_seconds": loaded_seconds,
         "capture_seconds": capture_seconds,
         "profile_graph_phases": options.get("profile_graph_phases", False),
-        "fast_allreduce": options.get("fast_allreduce", False),
         "overlap": overlap,
         "timing": "continuous_completions" if overlap else "synchronized_steps",
         **(
@@ -618,20 +616,12 @@ def _validate_configuration(model, cases, topology, options):
         "deepseek_v41",
     }:
         raise ValueError(f"{model} does not support balanced expert routing")
-    if options.get("fast_allreduce", False) and spec.family not in {
-        "gpt_oss",
-        "deepseek_v41",
-        "inkling2",
-    }:
-        raise ValueError(f"{model} does not support fast all-reduce")
     if spec.family == "inkling2" and (
         draft_tokens not in (0, 7) or prefill_chunk_size % 128
     ):
         raise ValueError(
             "Inkling 2 requires zero or seven drafts and 128-token aligned prefill chunks"
         )
-    if spec.family == "qwen3_5" and prefill_chunk_size > 4096:
-        raise ValueError(f"{model} supports prefill chunks up to 4096 tokens")
     if spec.family == "glm5_3_flash":
         if (
             topology.attn_tp != 1
@@ -677,8 +667,6 @@ def _validate_configuration(model, cases, topology, options):
     elif _apple_silicon(spec):
         if expert_backend != spec.expert_backend:
             raise ValueError(f"{model} uses {spec.expert_backend} experts")
-        if prefill_chunk_size != 4096:
-            raise ValueError(f"{model} prefills in 4096-token chunks")
     elif spec.family == "inkling2":
         if expert_backend not in ("triton", "cute-dsl"):
             raise ValueError("Inkling 2 expert backend must be triton or cute-dsl")
@@ -748,7 +736,6 @@ def run_benchmark(
     metadata: dict | None = None,
     expert_backend: str | None = None,
     profile_graph_phases: bool = False,
-    fast_allreduce: bool = False,
     retain_outputs: bool = False,
     overlap: bool = True,
     numa: Literal["auto", "off", "required"] = "auto",
@@ -794,7 +781,6 @@ def run_benchmark(
         metadata=metadata or {},
         expert_backend=expert_backend,
         profile_graph_phases=profile_graph_phases,
-        fast_allreduce=fast_allreduce,
         retain_outputs=retain_outputs,
         overlap=overlap,
         numa=numa,
@@ -1033,18 +1019,15 @@ def argument_parser() -> argparse.ArgumentParser:
         type=int,
         help="execution chunk size, separate from prompt length (default: model preset, at least 4096; subject to kernel limits)",
     )
-    for phase, default in (("prefill", "breakable"), ("decode", "full")):
-        parser.add_argument(
-            f"--{phase}-graph",
-            choices=("disabled", "breakable", "full"),
-            default=default,
-        )
+    parser.add_argument(
+        "--prefill-graph", choices=("disabled", "breakable"), default="breakable"
+    )
+    parser.add_argument("--decode-graph", choices=("disabled", "full"), default="full")
     parser.add_argument("--gpu-memory-utilization", type=float)
     parser.add_argument(
         "--expert-backend", choices=("flashinfer", "deepgemm", "triton", "cute-dsl")
     )
     parser.add_argument("--profile-graph-phases", action="store_true")
-    parser.add_argument("--fast-allreduce", action="store_true")
     parser.add_argument("--retain-outputs", action="store_true")
     parser.add_argument(
         "--skip-capacity-exceeded",
@@ -1166,7 +1149,7 @@ def _configuration(args):
     ]
     cases, budget_skips = _prefill_budget(cases, args.max_prefill_tokens)
     chunk = (
-        max(4096, spec.prefill_chunk_size)
+        spec.prefill_chunk_size
         if args.prefill_chunk_size is None
         else args.prefill_chunk_size
     )
@@ -1206,7 +1189,6 @@ def _configuration(args):
         if args.expert_backend is None
         else args.expert_backend,
         profile_graph_phases=args.profile_graph_phases,
-        fast_allreduce=args.fast_allreduce,
         retain_outputs=args.retain_outputs,
         overlap=args.overlap,
         numa=args.numa,
@@ -1285,9 +1267,12 @@ def main(argv=None) -> None:
                 artifact.cohort(
                     case["context_length"], case["batch_size"] * topology.attn_dp
                 )
-            if artifact.metadata["tokenizer"]["revision"] != spec.revision:
+            if (
+                artifact.metadata["tokenizer"]["revision"]
+                not in spec.prompt_tokenizer_revisions
+            ):
                 raise ValueError(
-                    "prompt artifact must use the pinned checkpoint tokenizer revision"
+                    "prompt artifact must use a tokenizer revision supported by this model"
                 )
         except (OSError, KeyError, ValueError) as error:
             parser.error(str(error))

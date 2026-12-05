@@ -10,7 +10,26 @@ from typing import Any
 import torch
 from torch import Tensor
 
-from resin_models_cuda.inkling2.cache import DeviceCache
+from resin_models_cuda.inkling2.cache import GLOBAL_GROUP, PAGE_TOKENS, DeviceCache
+
+MIN_SPLIT_QUERY_TOKENS = 1024
+MIN_UNBIASED_PREFIX_TOKENS = 16384
+
+
+def _unbiased_prefix_pages(end: int, tokens: int, relative_extent: int) -> int:
+    # The first query is at end - tokens. The largest possible biased key
+    # interval starts relative_extent - 1 tokens before that query.
+    far_tokens = (end - tokens - (relative_extent - 1)) // PAGE_TOKENS * PAGE_TOKENS
+    if tokens < MIN_SPLIT_QUERY_TOKENS or far_tokens < MIN_UNBIASED_PREFIX_TOKENS:
+        return 0
+    return far_tokens // PAGE_TOKENS
+
+
+@dataclass(frozen=True, slots=True)
+class _GlobalPrefillSplit:
+    pages: int
+    far_lengths: Tensor
+    near_lengths: Tensor
 
 
 @dataclass(frozen=True, slots=True)
@@ -22,6 +41,7 @@ class PagedAttentionBatch:
     max_lengths: dict[int, int]
     cu_query_lengths: Tensor
     log_tau: Tensor | None = None
+    global_prefill_split: _GlobalPrefillSplit | None = None
 
 
 def prepare_paged_attention_batch(
@@ -33,6 +53,7 @@ def prepare_paged_attention_batch(
     tokens: int,
     layer_counts: Mapping[int, int],
     log_tau: Tensor | None = None,
+    global_prefill_relative_extent: int | None = None,
 ) -> PagedAttentionBatch:
     """Build graph-stable page tables once for all attention layers."""
 
@@ -66,18 +87,40 @@ def prepare_paged_attention_batch(
         torch.arange(batch + 1, dtype=torch.int32, device=sequence_lengths.device)
         * tokens
     )
+    split = None
+    if (
+        global_prefill_relative_extent is not None
+        and batch == 1
+        and GLOBAL_GROUP in layer_counts
+    ):
+        # Serialized target prefill supplies the exact host endpoint. Full
+        # attention retains the entire prefix, so its pages start at token zero.
+        pages = _unbiased_prefix_pages(
+            max_lengths[GLOBAL_GROUP], tokens, global_prefill_relative_extent
+        )
+        if (
+            pages
+            and sequence_lengths.is_cuda
+            and torch.cuda.get_device_capability(sequence_lengths.device) == (10, 3)
+        ):
+            length = pages * PAGE_TOKENS
+            used = used_lengths[GLOBAL_GROUP]
+            split = _GlobalPrefillSplit(
+                pages, torch.full_like(used, length), used - length
+            )
     return PagedAttentionBatch(
         page_tables,
         used_lengths,
         max_lengths,
         cu_query_lengths,
         log_tau,
+        split,
     )
 
 
 @cache
 def relative_attention_score_mod(
-    rel_extent: int, window_at_start: int = 0
+    rel_extent: int, window_at_start: int = 0, *, skip_distant_bias: bool = False
 ) -> Callable[..., Any]:
     """Build FA4's hidden-conditioned relative-bias score modifier."""
 
@@ -105,11 +148,16 @@ def relative_attention_score_mod(
             rel_logits = aux_tensors[0]
             distance = (q_idx + local_offset) - kv_idx
             global_q = seqlen_info.offset_q + q_idx
-            distance_0 = distance[0]
-            relative = distance_0 if distance_0 >= 0 else 0
-            relative = relative if relative < rel_extent else rel_extent - 1
-            bias = rel_logits[global_q[0], h_idx[0], relative]
-            bias = Float32(bias) if distance_0 == relative else Float32(0.0)
+            relative = distance[0]
+            if const_expr(skip_distant_bias):
+                bias = Float32(0.0)
+                if (relative >= 0) & (relative < rel_extent):
+                    bias = Float32(rel_logits[global_q[0], h_idx[0], relative])
+            else:
+                index = relative if relative >= 0 else 0
+                index = index if index < rel_extent else rel_extent - 1
+                bias = rel_logits[global_q[0], h_idx[0], index]
+                bias = Float32(bias) if relative == index else Float32(0.0)
             scores = scores + bias
         if const_expr(window_at_start > 0):
             if kv_idx[0] < local_offset - window_at_start:
@@ -186,6 +234,9 @@ def paged_attention(
                 window_left
                 if window_anchor_at_start and window_left is not None
                 else 0,
+                # Full attention traverses tiles beyond the relative-bias table.
+                # Sliding layers benefit from their branch-free bias load.
+                skip_distant_bias=causal and window_left is None,
             ),
             aux_tensors=[relative_logits] if relative_logits is not None else [],
         )
@@ -209,13 +260,17 @@ def paged_attention(
         return (output, lse) if return_lse else output
     if output_dtype is not None and output_dtype != queries.dtype:
         raise ValueError("unsupported Inkling 2 attention output precision")
-    # Pack each draft block's grouped queries; batch size supplies more KV
-    # parallelism as split counts shrink. History lengths stay out of JIT policy.
+    # A complete draft block fits one packed query tile.
+    query_heads, head_dim = queries.shape[2:]
+    kv_heads = cache.keys.shape[-2]
+    heads_per_kv = query_heads // kv_heads
     packed_draft = (
         not causal
         and relative_logits is None
-        and (tokens, queries.shape[2], cache.keys.shape[-2], queries.shape[-1])
-        in ((8, 24, 4, 128), (8, 12, 2, 128))
+        and head_dim == 128
+        and tokens == 8
+        and query_heads % kv_heads == 0
+        and tokens * heads_per_kv <= 128
     )
     output = flash_attn_varlen_func(
         queries.reshape(batch * tokens, *queries.shape[2:]),
@@ -231,7 +286,7 @@ def paged_attention(
         causal=causal,
         window_size=(tile_window_left, None),
         num_splits=max(1, 16 // batch) if packed_draft else 1,
-        pack_gqa=packed_draft or 128 % (queries.shape[2] // cache.keys.shape[-2]) == 0,
+        pack_gqa=packed_draft or 128 % heads_per_kv == 0,
         return_lse=return_lse,
         **kwargs,
     )
@@ -253,32 +308,46 @@ def gated_attention(
     layer: int,
     prepared_batch: PagedAttentionBatch,
     relative_logits: Tensor,
+    softmax_scale: float,
     window_left: int | None = None,
     inputs_padded: bool = False,
     **kwargs: Any,
 ) -> Tensor:
     """Target attention with the FP32 sink/gate boundary and packed decode."""
 
+    from resin_models_cuda.inkling2.fa4_bias import (
+        DECODE_TOKENS,
+        native_bias_attention,
+        packed_decode_batch_supported,
+        packed_decode_group,
+        packed_decode_splits,
+    )
     from resin_models_cuda.inkling2.kernels import gate_sink
 
     batch, tokens, query_heads, dim = queries.shape
     heads = sinks.shape[-1]
     kv_heads = cache.keys.shape[-2]
+    padded_group = packed_decode_group(heads, kv_heads)
     if (
         queries.is_cuda
-        and (batch == 1 or inputs_padded)
-        and tokens in (1, 8)
-        and kv_heads in (2, 4, 8)
-        and heads == 6 * kv_heads
-        and query_heads == (8 * kv_heads if inputs_padded else heads)
+        and tokens in DECODE_TOKENS
+        and padded_group is not None
+        and packed_decode_batch_supported(
+            padded_group, batch, inputs_padded=inputs_padded
+        )
+        and query_heads == (padded_group * kv_heads if inputs_padded else heads)
         and dim == 128
     ):
-        from resin_models_cuda.inkling2.fa4_bias import decode_splits
-
-        splits = decode_splits(batch, kv_heads, window_left)
-        if inputs_padded and relative_logits.shape[-1] == 1280:
-            from resin_models_cuda.inkling2.fa4_bias import native_bias_attention
-
+        page_table = prepared_batch.page_tables[group_index][layer]
+        native_bias = inputs_padded and relative_logits.shape[-1] == 1280
+        splits = packed_decode_splits(
+            batch,
+            kv_heads,
+            padded_group,
+            window_left,
+            page_capacity=page_table.shape[1] if native_bias else None,
+        )
+        if native_bias:
             return native_bias_attention(
                 queries.flatten(0, 1),
                 cache.keys,
@@ -286,7 +355,7 @@ def gated_attention(
                 relative_logits,
                 gate.reshape(batch * tokens, heads, dim),
                 sinks.reshape(batch * tokens, heads),
-                page_table=prepared_batch.page_tables[group_index][layer],
+                page_table=page_table,
                 seqused_k=prepared_batch.used_lengths[group_index],
                 cu_seqlens_q=prepared_batch.cu_query_lengths,
                 tokens=tokens,
@@ -304,7 +373,7 @@ def gated_attention(
             relative_logits,
             gate.reshape(batch * tokens, heads, dim),
             sinks.reshape(batch * tokens, heads),
-            page_table=prepared_batch.page_tables[group_index][layer],
+            page_table=page_table,
             seqused_k=prepared_batch.used_lengths[group_index],
             cu_seqlens_q=prepared_batch.cu_query_lengths,
             tokens=tokens,
@@ -315,6 +384,29 @@ def gated_attention(
         ).view(batch, tokens, heads, dim)
     if inputs_padded:
         raise ValueError("padded Inkling inputs require the selected decode geometry")
+    split = prepared_batch.global_prefill_split
+    if (
+        group_index == GLOBAL_GROUP
+        and split is not None
+        and window_left is None
+        and kwargs.get("causal", True)
+    ):
+        from resin_models_cuda.inkling2.prefill_attention import gated_prefill_split
+
+        return gated_prefill_split(
+            queries.flatten(0, 1),
+            cache.keys,
+            cache.values,
+            relative_logits,
+            gate.reshape(batch * tokens, heads, dim),
+            sinks.reshape(batch * tokens, heads),
+            page_table=prepared_batch.page_tables[group_index][layer],
+            far_pages=split.pages,
+            far_lengths=split.far_lengths,
+            near_lengths=split.near_lengths,
+            cu_query=prepared_batch.cu_query_lengths,
+            softmax_scale=softmax_scale,
+        ).view_as(queries)
     output, lse = paged_attention(
         queries,
         cache=cache,
@@ -322,6 +414,7 @@ def gated_attention(
         layer=layer,
         prepared_batch=prepared_batch,
         relative_logits=relative_logits,
+        softmax_scale=softmax_scale,
         window_left=window_left,
         return_lse=True,
         output_dtype=torch.float32,

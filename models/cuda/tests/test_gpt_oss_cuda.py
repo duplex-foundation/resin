@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import inspect
 from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import cast
@@ -22,16 +21,16 @@ from resin.backend.cuda.graphs import default_decode_graph_shapes
 from resin.backend.cuda.runner import CudaRunner
 from resin.backend.cuda.sampling import FusedSampler
 from resin.backend.resources import CachePoolBinding
-from resin.backend.sampling import TorchSampler
 from resin.models.gpt_oss.plan import (
     PAGE_SIZE,
     PREFILL_CHUNK_SIZE,
     SLIDING_WINDOW,
     WINDOW_RETENTION_TOKENS,
     WINDOW_TABLE_WIDTH,
+    dense_page_table,
 )
 from resin.models.gpt_oss.plan import (
-    build_attention_batches as _build_attention_batches,
+    build_attention_batch as _build_attention_batch,
 )
 from resin_models_cuda.gpt_oss import cuda as gpt_oss_runtime
 from resin_models_cuda.gpt_oss.cuda import (
@@ -41,11 +40,10 @@ from resin_models_cuda.gpt_oss.cuda import (
     _router_logits,
     plan_gpt_oss_kv_capacity,
 )
-from resin_models_cuda.gpt_oss.model import SinkAttention, TopKRouter
-from resin_models_cuda.gpt_oss.paged_kv import paged_attention_host_inputs
+from resin_models_cuda.gpt_oss.model import TopKRouter
 
 
-def build_attention_batches(plan, *, parent_capacity: int = 2048):
+def build_attention_batch(plan, *, parent_capacity: int = 2048):
     layout = CacheLayout(
         parent_capacity=parent_capacity,
         groups=[
@@ -58,7 +56,7 @@ def build_attention_batches(plan, *, parent_capacity: int = 2048):
             ),
         ],
     )
-    return _build_attention_batches(plan, layout)
+    return _build_attention_batch(plan, layout)
 
 
 def _group_plan(group_index, rows, block_table_start_indices, positions, indptr):
@@ -228,6 +226,7 @@ class TestGptOssCudaNativePlan:
 
         monkeypatch.setattr(CudaRunner, "__init__", initialize)
         monkeypatch.setattr(GptOssCudaRunner, "_configure_cuda_graphs", configure)
+        monkeypatch.setattr(gpt_oss_runtime, "_load_fa4", lambda: None)
         monkeypatch.setattr(
             gpt_oss_runtime, "resolve_model_path", lambda *a, **k: "unused"
         )
@@ -241,7 +240,6 @@ class TestGptOssCudaNativePlan:
             GptOssCudaRunner(
                 device="cuda",
                 cache_parent_capacity=capacity,
-                kernel_attention=lambda: None,
             )
         assert received == [
             default_decode_graph_shapes(
@@ -276,27 +274,24 @@ class TestGptOssCudaNativePlan:
             cache_layout=runner.cache_layout if layout is None else layout,
         )
 
-    def test_kernels_are_flat_explicit_constructor_arguments(self) -> None:
-        parameters = inspect.signature(GptOssCudaRunner.__init__).parameters
-
-        assert "kernel_attention" in parameters
-        assert "kernel_moe" in parameters
-        assert "kernels" not in parameters
-        assert "moe_kernel" not in parameters
-        with pytest.raises(TypeError, match="kernel_attention"):
-            GptOssCudaRunner(device="cuda", kernel_attention=object())
-
     def test_graph_capture_inputs_use_only_the_reserved_null_page(self) -> None:
-        inputs = GptOssCudaRunner._graph_capture_inputs((2, 4))
+        runner = GptOssCudaRunner.__new__(GptOssCudaRunner)
+        runner.device = torch.device("cpu")
+        runner.vocab_size = 16
+        runner.parallel_groups = None
+        runner._sampler = FusedSampler.__new__(FusedSampler)
+        shape = (2, 4)
+        inputs = runner._decode_graph_inputs(shape, capture=True)
+        step = runner._new_decode_graph_step(shape)
 
-        assert inputs["token_indices"] == (0, 1)
-        assert inputs["sequence_indices"] == (0, 1)
-        assert inputs["full_page_table"] == (0,) * 8
-        assert inputs["sliding_page_table"] == (0,) * (2 * WINDOW_TABLE_WIDTH)
-        assert inputs["full_append_slots"] == (0, 1)
-        assert inputs["sliding_append_slots"] == (0, 1)
+        assert inputs.keys() == step.inputs.keys()
+        for name, values in inputs.items():
+            assert np.shape(values) == tuple(step.inputs[name].shape)
+        for name in ("full", "sliding"):
+            np.testing.assert_array_equal(inputs[f"{name}_page_table"], 0)
+            np.testing.assert_array_equal(inputs[f"{name}_append_slots"], [0, 1])
 
-    @pytest.mark.parametrize("rows,expected_bucket", [(3, 4), (4, 4), (6, 8)])
+    @pytest.mark.parametrize("rows,expected_bucket", [(3, 3), (5, 6), (7, 8)])
     def test_decode_graph_buckets_preserve_live_rows_and_isolate_padding(
         self, rows, expected_bucket
     ) -> None:
@@ -309,7 +304,7 @@ class TestGptOssCudaNativePlan:
                 for row in range(rows)
             ],
         )
-        _, batch = build_attention_batches(plan)
+        batch = build_attention_batch(plan)
         runner = object.__new__(GptOssCudaRunner)
         runner.parallel_groups = None
         runner.vocab_size = 16
@@ -336,21 +331,23 @@ class TestGptOssCudaNativePlan:
         mode, shape, inputs = captured.pop()
         assert mode == "decode"
         assert shape == (expected_bucket, 4)
-        expected = paged_attention_host_inputs(
-            batch, {"full": 4, "sliding": WINDOW_TABLE_WIDTH}
-        )
-        for name, values in expected.items():
-            np.testing.assert_array_equal(inputs[name][: len(values)], values)
         for name, values in FusedSampler.host_inputs(plan, 16).items():
             assert inputs[name][:rows] == values
         for name in ("token_ids", "positions"):
             np.testing.assert_array_equal(inputs[name][:rows], getattr(plan, name))
             np.testing.assert_array_equal(inputs[name][rows:], 0)
-        for name in ("token_indices", "sequence_indices"):
-            np.testing.assert_array_equal(inputs[name], np.arange(expected_bucket))
-        for name, width in (("full", 4), ("sliding", WINDOW_TABLE_WIDTH)):
+        for group, width in zip(batch.groups, (4, WINDOW_TABLE_WIDTH), strict=True):
+            name = group.name
+            pages = inputs[f"{name}_page_table"]
             np.testing.assert_array_equal(
-                inputs[f"{name}_page_table"][rows * width :], 0
+                pages[:rows], dense_page_table(group, rows, width)
+            )
+            np.testing.assert_array_equal(pages[rows:], 0)
+            np.testing.assert_array_equal(
+                inputs[f"{name}_seqused_k"][:rows], group.lengths
+            )
+            np.testing.assert_array_equal(
+                inputs[f"{name}_append_slots"][:rows], group.append_slots
             )
             np.testing.assert_array_equal(inputs[f"{name}_seqused_k"][rows:], 1)
             np.testing.assert_array_equal(
@@ -368,7 +365,7 @@ class TestGptOssCudaNativePlan:
         self, monkeypatch, phase
     ) -> None:
         plan = _flat_plan([130, 260], [1, 1], phase=phase)
-        batches = build_attention_batches(plan)
+        batches = build_attention_batch(plan)
         runner = object.__new__(GptOssCudaRunner)
         setattr(runner, "device", "cpu")
         runner.hidden_size = 2
@@ -381,12 +378,8 @@ class TestGptOssCudaNativePlan:
         setattr(runner, "_graph_forward", lambda *_: None)
         setattr(runner, "_model", SimpleNamespace(lm_head=lambda hidden: hidden))
         setattr(runner, "_sampler", lambda logits, _: logits.argmax(dim=-1))
-        setattr(
-            runner,
-            "_tensorize",
-            lambda host, *_: SimpleNamespace(
-                sequence_indices=torch.tensor(host.sequence_indices)
-            ),
+        monkeypatch.setattr(
+            gpt_oss_runtime, "stage_paged_attention_batch", lambda host, _: host
         )
         events = []
 
@@ -396,7 +389,7 @@ class TestGptOssCudaNativePlan:
 
         setattr(runner, "_forward_batch", forward)
         monkeypatch.setattr(
-            gpt_oss_runtime, "build_attention_batches", lambda *_: batches
+            gpt_oss_runtime, "build_attention_batch", lambda *_: batches
         )
         monkeypatch.setattr(
             gpt_oss_runtime,
@@ -456,90 +449,66 @@ class TestGptOssCudaNativePlan:
                 fresh.bind_resources(self._resources(fresh, pool_id=invalid))
 
     def test_prefill_tables_are_derived_from_history_and_window_csr(self) -> None:
-        batches, decode = build_attention_batches(_prefill_plan())
-
-        assert decode is None
-        assert len(batches) == 1
-        batch = batches[0]
+        batch = build_attention_batch(_prefill_plan())
         assert batch.phase == BatchPhase.PREFILL
-        assert batch.sequence_indices == (0, 1)
         assert batch.query_lengths == (128, 5)
-        assert batch.token_indices[:3].tolist() == [0, 1, 2]
-        assert batch.token_indices[-3:].tolist() == [130, 131, 132]
-        assert batch.group("full").width == 2
-        assert batch.group("full").page_table.tolist() == [1, 1, 129, 130]
-        assert batch.group("full").lengths == (128, 135)
-        assert batch.group("sliding").width == WINDOW_TABLE_WIDTH
-        assert (
-            batch.group("sliding").page_table[:WINDOW_TABLE_WIDTH].tolist()
-            == [1025] * WINDOW_TABLE_WIDTH
-        )
-        assert batch.group("sliding").page_table[
-            WINDOW_TABLE_WIDTH : WINDOW_TABLE_WIDTH + 2
-        ].tolist() == [1153, 1154]
-        assert batch.group("sliding").lengths == (128, 135)
-        assert batch.group("full").append_slots[0] == 128
-        assert batch.group("full").append_slots[-1] == 130 * 128 + 6
-        assert batch.group("sliding").append_slots[-1] == 1154 * 128 + 6
+        full, sliding = batch.groups
+        assert full.width == 2
+        assert dense_page_table(full, 2, full.width).tolist() == [[1, 1], [129, 130]]
+        assert full.lengths == (128, 135)
+        assert sliding.width == WINDOW_TABLE_WIDTH
+        pages = dense_page_table(sliding, 2, sliding.width)
+        assert pages[0].tolist() == [1025] * WINDOW_TABLE_WIDTH
+        assert pages[1, :2].tolist() == [1153, 1154]
+        assert sliding.lengths == (128, 135)
+        assert full.append_slots[0] == 128
+        assert full.append_slots[-1] == 130 * 128 + 6
+        assert sliding.append_slots[-1] == 1154 * 128 + 6
 
     def test_one_token_continuation_remains_explicit_prefill(self) -> None:
         plan = _flat_plan([260], [1])
-        prefill, decode = build_attention_batches(plan)
+        batch = build_attention_batch(plan)
 
-        assert decode is None
-        assert len(prefill) == 1
-        batch = prefill[0]
+        assert batch.phase == BatchPhase.PREFILL
         assert batch.query_lengths == (1,)
-        assert batch.token_indices.tolist() == [0]
-        assert batch.group("full").page_table.tolist() == [1, 2, 3]
-        assert batch.group("full").lengths == (261,)
-        assert batch.group("sliding").page_table[:3].tolist() == [1025, 1026, 1027]
-        assert batch.group("sliding").lengths == (261,)
+        full, sliding = batch.groups
+        assert full.pages[0].tolist() == [1, 2, 3]
+        assert full.lengths == (261,)
+        assert sliding.pages[0].tolist() == [1025, 1026, 1027]
+        assert sliding.lengths == (261,)
 
     def test_graph_padding_repeats_only_pages_owned_by_each_row(self) -> None:
-        _, batch = build_attention_batches(_decode_plan())
-        assert batch is not None
-        inputs = paged_attention_host_inputs(
-            batch, {"full": 4, "sliding": WINDOW_TABLE_WIDTH}
-        )
-        assert inputs["full_page_table"].tolist() == [
-            1,
-            2,
-            1,
-            1,
-            129,
-            130,
-            131,
-            129,
+        batch = build_attention_batch(_decode_plan())
+        assert dense_page_table(batch.groups[0], 2, 4).tolist() == [
+            [1, 2, 1, 1],
+            [129, 130, 131, 129],
         ]
 
     def test_decode_tables_and_append_slots_come_from_sparse_groups(self) -> None:
-        _, batch = build_attention_batches(_decode_plan())
+        batch = build_attention_batch(_decode_plan())
 
-        assert batch is not None
-        assert batch is not None
-        assert batch.sequence_indices == (0, 1)
         assert batch.query_lengths == (1, 1)
-        assert batch.group("full").width == 3
-        assert batch.group("full").page_table.tolist() == [1, 2, 1, 129, 130, 131]
-        assert batch.group("full").lengths == (131, 261)
-        assert batch.group("sliding").page_table[:3].tolist() == [1025, 1026, 1025]
-        assert batch.group("sliding").page_table[
-            WINDOW_TABLE_WIDTH : WINDOW_TABLE_WIDTH + 3
-        ].tolist() == [1153, 1154, 1155]
-        assert batch.group("sliding").lengths == (131, 261)
-        assert batch.group("sliding").append_slots.tolist() == [
+        full, sliding = batch.groups
+        assert full.width == 3
+        assert [row.tolist() for row in full.pages] == [[1, 2], [129, 130, 131]]
+        assert full.lengths == (131, 261)
+        assert [row.tolist() for row in sliding.pages] == [
+            [1025, 1026],
+            [1153, 1154, 1155],
+        ]
+        assert sliding.lengths == (131, 261)
+        assert sliding.append_slots.tolist() == [
             1026 * 128 + 2,
             1155 * 128 + 4,
         ]
-        assert batch.group("full").append_slots.tolist() == [2 * 128 + 2, 131 * 128 + 4]
+        assert full.append_slots.tolist() == [2 * 128 + 2, 131 * 128 + 4]
 
     def test_frozen_append_destinations_are_a_validation_oracle(self) -> None:
         plan = _prefill_plan()
         append = plan.cache_groups[1].append_slab_ids.copy()
         append[0] += 1
         with pytest.raises(ValueError, match="append target"):
-            build_attention_batches(_replace_group(plan, 1, append_slab_ids=append))
+            build_attention_batch(_replace_group(plan, 1, append_slab_ids=append))
 
     def test_group_order_suffix_and_parent_ownership_fail_closed(self) -> None:
         with pytest.raises(ValueError, match="ordered"):
@@ -547,30 +516,30 @@ class TestGptOssCudaNativePlan:
 
         plan = _flat_plan([9000], [1])
         with pytest.raises(ValueError, match="active range"):
-            build_attention_batches(
+            build_attention_batch(
                 _replace_group(plan, 1, block_table_start_indices=[0])
             )
 
         plan = _flat_plan([0], [1])
         with pytest.raises(ValueError, match="cannot address"):
-            build_attention_batches(
+            build_attention_batch(
                 _replace_group(plan, 1, block_slab_ids=[1], append_slab_ids=[1])
             )
 
         with pytest.raises(ValueError, match="outside"):
-            build_attention_batches(plan, parent_capacity=128)
+            build_attention_batch(plan, parent_capacity=128)
 
     def test_multi_page_prefill_is_validated_before_device_work(self) -> None:
-        prefill, decode = build_attention_batches(_flat_plan([0], [PREFILL_CHUNK_SIZE]))
+        batch = build_attention_batch(_flat_plan([0], [PREFILL_CHUNK_SIZE]))
 
-        assert decode is None
-        assert prefill[0].query_lengths == (PREFILL_CHUNK_SIZE,)
-        assert prefill[0].group("full").width == PREFILL_CHUNK_SIZE // 128
-        assert prefill[0].group("sliding").width == WINDOW_TABLE_WIDTH
-        assert len(set(prefill[0].group("sliding").append_slots)) == PREFILL_CHUNK_SIZE
+        assert batch.query_lengths == (PREFILL_CHUNK_SIZE,)
+        full, sliding = batch.groups
+        assert full.width == PREFILL_CHUNK_SIZE // 128
+        assert sliding.width == WINDOW_TABLE_WIDTH
+        assert len(set(sliding.append_slots)) == PREFILL_CHUNK_SIZE
 
         with pytest.raises(ValueError, match="exceeds 8192"):
-            build_attention_batches(_flat_plan([0], [PREFILL_CHUNK_SIZE + 1]))
+            build_attention_batch(_flat_plan([0], [PREFILL_CHUNK_SIZE + 1]))
 
     def test_zeroed_kv_storage_shares_both_group_views(self) -> None:
         from resin_models_cuda.gpt_oss.paged_kv import PagedKvArena
@@ -602,7 +571,9 @@ class TestGptOssCudaTinyOracle:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         runner = GptOssCudaRunner.__new__(GptOssCudaRunner)
-        setattr(runner, "tensor_parallel", SimpleNamespace(enabled=True))
+        setattr(
+            runner, "tensor_parallel", SimpleNamespace(enabled=True, sum=lambda x: x)
+        )
         projection = torch.nn.Linear(4, 3, bias=True, dtype=torch.bfloat16)
         hidden = torch.randn(2, 4, dtype=torch.bfloat16)
         calls = []
@@ -634,11 +605,13 @@ class TestGptOssCudaTinyOracle:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         runner = GptOssCudaRunner.__new__(GptOssCudaRunner)
-        # The BF16-only fused all-reduce cannot preserve FP32 GEMM partials.
-        monkeypatch.setattr(runner, "_allreduce_workspace", object(), raising=False)
-        partial = torch.full((1, 2, 4), 1000.75, dtype=torch.float32)
+        projection = torch.nn.Linear(4, 4, dtype=torch.bfloat16)
+        torch.nn.init.constant_(projection.bias, 0.75)
         residual = torch.full((1, 2, 4), 0.5, dtype=torch.bfloat16)
         calls = []
+
+        def mm(left, right, *, out_dtype):
+            return torch.full((left.shape[0], right.shape[1]), 1000, dtype=out_dtype)
 
         def reduce(tensor):
             assert tensor.dtype == torch.float32
@@ -651,89 +624,18 @@ class TestGptOssCudaTinyOracle:
             calls.append("norm")
             return tensor, tensor + residual
 
-        setattr(runner, "tensor_parallel", SimpleNamespace(sum=reduce))
+        setattr(runner, "tensor_parallel", SimpleNamespace(enabled=True, sum=reduce))
+        monkeypatch.setattr(gpt_oss_runtime.torch, "mm", mm)
         monkeypatch.setattr(gpt_oss_runtime, "rmsnorm", norm)
-        normalized, combined = runner._allreduce_residual_rmsnorm(
+        partial = runner._attention_output_projection(
+            projection, residual.squeeze(0)
+        ).unsqueeze(0)
+        normalized, combined = runner._residual_rmsnorm(
             partial, residual, torch.ones(4, dtype=torch.bfloat16), 1e-5
         )
         assert calls == ["reduce", "norm"]
         torch.testing.assert_close(normalized, torch.full_like(residual, 2))
         torch.testing.assert_close(combined, torch.full_like(residual, 2.5))
-
-    def test_flashinfer_allreduce_fuses_residual_and_rmsnorm(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        import torch
-
-        runner = GptOssCudaRunner.__new__(GptOssCudaRunner)
-        monkeypatch.setattr(
-            runner,
-            "_allreduce_workspace",
-            SimpleNamespace(backend="trtllm"),
-            raising=False,
-        )
-        partial = torch.randn(1, 3, 8, dtype=torch.bfloat16)
-        residual = torch.randn(1, 3, 8, dtype=torch.bfloat16)
-        weight = torch.randn(8, dtype=torch.bfloat16)
-        eps = 1e-5
-        calls = []
-
-        def fused(**kwargs):
-            calls.append(kwargs)
-            combined = kwargs["input"] + kwargs["residual_in"]
-            kwargs["residual_out"].copy_(combined)
-            normalized = combined.float()
-            normalized *= torch.rsqrt(
-                normalized.square().mean(-1, keepdim=True) + kwargs["rms_eps"]
-            )
-            kwargs["norm_out"].copy_((normalized * kwargs["rms_gamma"]).bfloat16())
-            return kwargs["norm_out"]
-
-        monkeypatch.setattr("resin_models_cuda.gpt_oss.cuda.allreduce_fusion", fused)
-        normalized, combined = runner._allreduce_residual_rmsnorm(
-            partial, residual, weight, eps
-        )
-
-        expected_combined = partial + residual
-        expected_normalized = expected_combined.float()
-        expected_normalized *= torch.rsqrt(
-            expected_normalized.square().mean(-1, keepdim=True) + eps
-        )
-        expected_normalized = (expected_normalized * weight).bfloat16()
-        torch.testing.assert_close(combined, expected_combined)
-        torch.testing.assert_close(normalized, expected_normalized)
-        assert "use_oneshot" not in calls[0]
-        assert not calls[0]["launch_with_pdl"]
-        assert calls[0]["trigger_completion_at_end"]
-
-    def test_packed_qkv_matches_three_loaded_projections(self) -> None:
-        import torch
-
-        # This projection-only fixture supplies the checkpoint-loaded fields.
-        attention = cast(
-            SinkAttention,
-            SimpleNamespace(
-                q_proj=torch.nn.Linear(8, 12, bias=True),
-                k_proj=torch.nn.Linear(8, 4, bias=True),
-                v_proj=torch.nn.Linear(8, 4, bias=True),
-            ),
-        )
-        hidden = torch.randn(7, 8)
-        expected = torch.cat(
-            (
-                attention.q_proj(hidden),
-                attention.k_proj(hidden),
-                attention.v_proj(hidden),
-            ),
-            dim=-1,
-        )
-
-        SinkAttention.pack_qkv_projection(attention)
-
-        torch.testing.assert_close(attention.qkv_proj(hidden), expected)
-        assert not hasattr(attention, "q_proj")
-        assert not hasattr(attention, "k_proj")
-        assert not hasattr(attention, "v_proj")
 
     @pytest.mark.parametrize("rows", [128, 129])
     def test_router_dispatches_at_tinygemm_row_boundary(self, monkeypatch, rows):
@@ -761,21 +663,15 @@ class TestGptOssCudaTinyOracle:
         torch.testing.assert_close(actual, expected)
         assert calls == ([128] if rows == 128 else [])
 
-    @pytest.mark.parametrize("top_k,experts", [(4, 32), (4, 128), (2, 16)])
-    def test_router_selects_fused_or_generic_topk(self, monkeypatch, top_k, experts):
-        router = cast(TopKRouter, SimpleNamespace(top_k=top_k, balanced_routing=None))
-        logits = torch.randn(3, experts, dtype=torch.bfloat16)
-        fused = (object(), object())
-        monkeypatch.setattr(gpt_oss_runtime, "top4_softmax", lambda value: fused)
+    def test_router_falls_back_for_other_expert_counts(self):
+        router = cast(TopKRouter, SimpleNamespace(top_k=4, balanced_routing=None))
+        logits = torch.randn(3, 16, dtype=torch.bfloat16)
         actual = _route(router, logits)
-        if top_k == 4:
-            assert actual is fused
-        else:
-            values, indices = logits.topk(top_k, dim=-1)
-            torch.testing.assert_close(actual[0], indices)
-            torch.testing.assert_close(actual[1], values.softmax(-1))
+        values, indices = logits.topk(4, dim=-1)
+        torch.testing.assert_close(actual[0], indices)
+        torch.testing.assert_close(actual[1], values.softmax(-1))
 
-    def test_synthetic_routes_balance_ep_owners_in_both_router_paths(self):
+    def test_benchmark_routing_balances_expert_parallel_owners(self):
         from resin.bench import BenchmarkRunner
         from resin.models.gpt_oss.config import GptOssConfig
 
@@ -793,7 +689,8 @@ class TestGptOssCudaTinyOracle:
             router.weight.zero_()
             router.bias.copy_(torch.arange(32))
         hidden = torch.zeros(1, 8)
-        assert (router(hidden)[2] // 16 == 1).all()
+        logits = torch.nn.functional.linear(hidden, router.weight, router.bias)
+        assert (logits.topk(4).indices // 16 == 1).all()
         BenchmarkRunner(
             SimpleNamespace(
                 _model=torch.nn.Sequential(router),
@@ -804,39 +701,9 @@ class TestGptOssCudaTinyOracle:
             ),
             balanced_experts=True,
         )
-        logits, weights, indices = router(hidden)
+        indices, weights = _route(router, logits)
         assert indices.tolist() == [[2, 18, 3, 19]]
-        cuda_indices, cuda_weights = _route(router, logits)
-        torch.testing.assert_close(cuda_indices, indices)
-        torch.testing.assert_close(cuda_weights, weights)
         torch.testing.assert_close(weights, logits.gather(1, indices).softmax(-1))
-
-    def test_static_decode_step_restores_rust_sequence_order_before_sampling(
-        self,
-    ) -> None:
-        import torch
-
-        runner = GptOssCudaRunner.__new__(GptOssCudaRunner)
-        setattr(runner, "_sampler", TorchSampler())
-        runner.parallel_groups = None
-        setattr(runner, "device", "cpu")
-        runner.hidden_size = 3
-        runner.vocab_size = 3
-        runner._graph_logits = {}
-        setattr(runner, "_model", SimpleNamespace(lm_head=lambda hidden: hidden))
-        setattr(
-            runner,
-            "_forward_batch",
-            lambda *_args: torch.tensor(
-                [[0.0, 5.0, 1.0], [4.0, 0.0, 1.0]], dtype=torch.bfloat16
-            ),
-        )
-        step = runner._new_decode_graph_step((2, 1))
-        step.inputs["sequence_indices"].copy_(torch.tensor([1, 0]))
-
-        step.launch()
-
-        assert step.output.tolist() == [0, 1]
 
     def test_rotary_adapter_passes_packed_rows_in_place_and_skips_empty(
         self, monkeypatch

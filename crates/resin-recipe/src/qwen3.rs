@@ -106,6 +106,10 @@ fn render_tool_calls(prompt: &mut Prompt, message: &Value, content: &str) -> Res
 }
 
 impl crate::Recipe for Qwen3Recipe {
+    fn from_config(params: Value, _defaults: &crate::RecipeDefaults<'_>) -> Result<Self, Error> {
+        Ok(Self::new(crate::recipe::params(params)?))
+    }
+
     fn message_policy(&self) -> MessagePolicy {
         MessagePolicy {
             roles: &["system", "user", "assistant", "tool"],

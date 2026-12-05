@@ -22,10 +22,10 @@ dependencies = ["blake3>=1.0,<2", "numpy>=1.26,<3", "torch>=2.13.0"]
 cuda = [
   "flashinfer-python>=0.6.15.post1; sys_platform == 'linux'",
   "cuda-bindings>=13.3,<14; sys_platform == 'linux'",
-  "nvidia-cutlass-dsl==4.6.2; sys_platform == 'linux'",
-  "nvidia-cutlass-dsl-libs-base==4.6.2; sys_platform == 'linux'",
+  "nvidia-cutlass-dsl==4.8.1; sys_platform == 'linux'",
+  "nvidia-cutlass-dsl-libs-base==4.8.1; sys_platform == 'linux'",
   "apache-tvm-ffi==0.1.12; sys_platform == 'linux'",
-  "quack-kernels==0.6.4; sys_platform == 'linux'",
+  "quack-kernels==0.6.5; sys_platform == 'linux'",
 ]
 
 [dependency-groups]
@@ -91,7 +91,7 @@ known-first-party = [
 ]
 
 [tool.pytest.ini_options]
-pythonpath = [".", "models/cuda", "models/mlx", "models/torch", "models/tpu"]
+pythonpath = [".", "tests", "tests/runtime", "models/cuda", "models/mlx", "models/torch", "models/tpu"]
 testpaths = ["tests", "models/cuda/tests", "models/mlx/tests", "models/torch/tests", "models/tpu/tests"]
 
 [tool.uv]
@@ -100,8 +100,8 @@ default-groups = ["dev"]
 # do not become dependencies of the published core Resin package.
 override-dependencies = [
   "apache-tvm-ffi==0.1.12; sys_platform == 'linux'",
-  "nvidia-cutlass-dsl==4.6.2; sys_platform == 'linux'",
-  "nvidia-cutlass-dsl-libs-base==4.6.2; sys_platform == 'linux'",
+  "nvidia-cutlass-dsl==4.8.1; sys_platform == 'linux'",
+  "nvidia-cutlass-dsl-libs-base==4.8.1; sys_platform == 'linux'",
 ]
 
 # DeepGEMM's setup.py imports CUDA while computing metadata. Keep resolution
@@ -133,7 +133,7 @@ deep-gemm = [
 ]
 flash-mla = [
   { requirement = "torch", match-runtime = true },
-  "triton==3.7.1",
+  "triton==3.9.0",
   "setuptools==80.9.0",
   "wheel==0.45.1",
   "ninja>=1.11",
@@ -141,7 +141,7 @@ flash-mla = [
 ]
 deep-select = [
   { requirement = "torch", match-runtime = true },
-  "triton==3.7.1",
+  "triton==3.9.0",
   "setuptools==80.9.0",
   "wheel==0.45.1",
   "ninja>=1.11",

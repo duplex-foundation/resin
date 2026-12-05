@@ -5,16 +5,11 @@ from typing import Protocol
 
 from resin._resin import (
     Audio,
-    DeepSeekV41Image,
-    DeepSeekV41Media,
-    Gemma4Media,
-    Glm53FlashMedia,
     Image,
-    Inkling2Media,
+    Media,
     Message,
     NativeRecipe,
     ParserEvent,
-    Qwen35Media,
     ReasoningDelta,
     RenderedPrompt,
     RenderOptions,
@@ -33,7 +28,6 @@ from resin._resin import (
 from resin._resin import RecipeTokenizer as Tokenizer
 from resin.protocols import (
     FinalizingResponseParser,
-    MediaInput,
     MediaTokenSpan,
     ResponseParser,
     TokenSpan,
@@ -52,6 +46,9 @@ class Recipe(Protocol):
 
     We recommend using one of the recipes in the `resin-recipe` crate, which
     includes optimized incremental parsers in Rust.
+
+    Custom recipes can expose an ``input_modalities`` sequence for model discovery;
+    the HTTP server defaults to ``["text"]`` when it is omitted.
     """
 
     @property
@@ -80,20 +77,14 @@ class Recipe(Protocol):
 __all__ = [
     "Audio",
     "ContentBlock",
-    "DeepSeekV41Image",
-    "DeepSeekV41Media",
     "FinalizingResponseParser",
-    "Gemma4Media",
     "Image",
-    "Inkling2Media",
+    "Media",
     "MediaBlock",
-    "MediaInput",
     "MediaTokenSpan",
     "Message",
     "NativeRecipe",
     "ParserEvent",
-    "Qwen35Media",
-    "Glm53FlashMedia",
     "Recipe",
     "ReasoningDelta",
     "RenderedPrompt",

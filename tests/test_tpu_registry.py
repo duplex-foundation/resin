@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 from types import ModuleType
 from typing import Any, cast
@@ -253,12 +254,14 @@ def test_qwen3_chat_recipe_matches_the_checkpoint_template(name, thinking):
     reference = AutoTokenizer.from_pretrained(
         QWEN3_TOKENIZER_DIR, local_files_only=True
     )
+    assert reference is not None
     expected = reference.apply_chat_template(
         rows,
         tokenize=True,
         add_generation_prompt=True,
         enable_thinking=thinking,
     )
+    assert isinstance(expected, Mapping)
     assert list(prompt.token_ids) == list(expected["input_ids"])
 
 

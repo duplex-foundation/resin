@@ -16,7 +16,6 @@ from typing import TYPE_CHECKING, Literal, cast, overload
 import numpy as np
 import torch
 import torch.distributed as dist
-import torch.nn.functional as F
 from tokenizers import Tokenizer
 
 from resin import BatchPhase, RunnerConfig
@@ -29,18 +28,12 @@ from resin.backend.cuda.completion import (
 )
 from resin.backend.cuda.graphs import (
     CudaGraphMode,
-    CudaGraphProgram,
-    CudaGraphRegion,
     CudaGraphStep,
     GraphShape,
     resolve_decode_graph_shapes,
 )
 from resin.backend.cuda.metrics import observe_execution
-from resin.backend.cuda.parallel import (
-    FlashInferAllReduce,
-    TensorParallelContext,
-    TensorParallelLayout,
-)
+from resin.backend.cuda.parallel import TensorParallelContext
 from resin.backend.cuda.runner import (
     CudaRunner,
     capture_sampling_inputs,
@@ -60,7 +53,9 @@ from resin.backend.sampling import (
 from resin.backend.speculative import SpeculativeStats
 from resin.backend.topology import ParallelGroups, ParallelismCapabilities
 from resin.backend.torch import use_default_dtype
-from resin.recipe import DeepSeekV41Media
+from resin.models.vision import image_patches, media_identity
+from resin.recipe import Media
+from resin_models_cuda.deepseek_v41.cache import CacheArena, CacheGeometry
 from resin_models_cuda.deepseek_v41.checkpoint import load_config, resolve_model_path
 
 if TYPE_CHECKING:
@@ -69,7 +64,6 @@ if TYPE_CHECKING:
 
 
 # Image-kind tags in the native recipe's prepared payload.
-IMAGE_START, IMAGE, IMAGE_NEW_LINE, IMAGE_END = range(4)
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,12 +93,11 @@ class DeepSeekV41CudaRunner(CudaRunner):
         cuda_graph_prefill: str = "breakable",
         cuda_graph_decode: str = "full",
         cuda_graph_decode_shapes: object | None = None,
-        fast_allreduce: bool = True,
         speculative_draft_tokens: int = 0,
         profile_graph_phases: bool = False,
         gpu_memory_utilization: float = 0.95,
         cache_parent_capacity: int | None = None,
-        prefill_chunk_size: int = 4096,
+        prefill_chunk_size: int = 8192,
         expert_backend: str = "flashinfer",
         swa_replay_tokens: int = 140,
         swa_replay_mode: str = "compact",
@@ -132,7 +125,7 @@ class DeepSeekV41CudaRunner(CudaRunner):
                 raise ValueError("DeepGEMM requires ADP=EP=world_size and expert_tp=1")
         self.expert_backend = expert_backend
         self._media_features: dict[
-            int, tuple[DeepSeekV41Media, dict[int, torch.Tensor]]
+            int, tuple[tuple[Media, ...], dict[int, torch.Tensor]]
         ] = {}
         self._vision_feature_cache = VisionFeatureCache()
         if isinstance(max_seq_len, bool) or not isinstance(max_seq_len, int):
@@ -172,15 +165,7 @@ class DeepSeekV41CudaRunner(CudaRunner):
             self.parallelism_capabilities.validate(
                 parallel_groups.topology, model="DeepSeek-V4.1"
             )
-            tensor_parallel = TensorParallelContext(
-                TensorParallelLayout(
-                    rank=parallel_groups.attn_tp.local_rank,
-                    size=parallel_groups.attn_tp.size,
-                ),
-                parallel_groups.attn_tp.handle
-                if parallel_groups.attn_tp.size > 1
-                else None,
-            )
+            tensor_parallel = TensorParallelContext.from_group(parallel_groups.attn_tp)
         elif tensor_parallel is None:
             tensor_parallel = TensorParallelContext()
         if tensor_parallel.size != 1:
@@ -199,16 +184,6 @@ class DeepSeekV41CudaRunner(CudaRunner):
         torch.cuda.set_device(self.device)
         if torch.cuda.get_device_capability(self.device)[0] < 10:
             raise RuntimeError("the DeepSeek-V4.1 runner requires Blackwell")
-        if parallel_groups is None and self.tensor_parallel_size > 1:
-            if not dist.is_initialized():
-                raise RuntimeError(
-                    "DeepSeek-V4.1 TP requires an initialized process group"
-                )
-            if (
-                dist.get_world_size() != self.tensor_parallel_size
-                or dist.get_rank() != self.tensor_parallel_rank
-            ):
-                raise ValueError("the default process group does not match TP layout")
 
         self.model_path, self.config = self._checkpoint(model)
         self.config.validate_tensor_parallel(self.tensor_parallel_size)
@@ -287,53 +262,10 @@ class DeepSeekV41CudaRunner(CudaRunner):
         else:
             inference_values["n_mtp_layers"] = 0
         args, self._model = self._build_model(inference_values)
-        self._allreduce = FlashInferAllReduce(
-            self.tensor_parallel,
-            max_token_num=max_batch_size * max(1, speculative_draft_tokens + 1),
-            hidden_dim=self.config.hidden_size,
-            dtype=torch.bfloat16,
-            enabled=fast_allreduce,
-        )
-        index_widths = sorted(
-            {
-                min(
-                    ((args.max_seq_len + 255) // 256) * 64,
-                    ((shape[1] + 255) // 256) * 64,
-                )
-                for shape in decode_graph_shapes
-            }
-        )
-        self._index_allreduces = {
-            width: FlashInferAllReduce(
-                self.tensor_parallel,
-                max_token_num=max_batch_size * max(1, speculative_draft_tokens + 1),
-                hidden_dim=(width + 7) // 8 * 8,
-                dtype=torch.bfloat16,
-                enabled=fast_allreduce,
-            )
-            for width in index_widths
-        }
-
-        def reduce_index_scores(tensor: torch.Tensor) -> torch.Tensor:
-            reducer = self._index_allreduces.get(tensor.shape[-1])
-            if reducer is None:
-                return self.tensor_parallel.sum(tensor)
-            padding = reducer.hidden_dim - tensor.shape[-1]
-            if padding == 0:
-                return reducer.sum(tensor)
-            padded = F.pad(tensor, (0, padding))
-            return reducer.sum(padded)[..., : tensor.shape[-1]].contiguous()
-
-        self.allreduce_backend = self._allreduce.backend
-        self._model.set_allreduce(
-            self._allreduce.sum,
-            indexer_reducer=reduce_index_scores,
-        )
         self.weight_load = self._load_weights()
         self._prepare_model_weights()
         self._configure_parallel_graphs(self._model, parallel_groups)
 
-        cache_backend = self._cache_backend()
         self.cache_geometry = self._build_cache_geometry(args)
         torch.cuda.synchronize(self.device)
         free_memory, total_memory = torch.cuda.mem_get_info(self.device)
@@ -357,16 +289,6 @@ class DeepSeekV41CudaRunner(CudaRunner):
                 group=parallel_groups.replica.handle,
             )
             local_capacity = int(capacity_tensor.item())
-        elif self.tensor_parallel.enabled:
-            capacity_tensor = torch.tensor(
-                local_capacity, dtype=torch.int64, device=self.device
-            )
-            dist.all_reduce(
-                capacity_tensor,
-                op=dist.ReduceOp.MIN,
-                group=self.tensor_parallel.process_group,
-            )
-            local_capacity = int(capacity_tensor.item())
         self.cache_capacity_plan = replace(
             capacity_plan,
             parent_capacity=local_capacity,
@@ -374,14 +296,8 @@ class DeepSeekV41CudaRunner(CudaRunner):
             * capacity_plan.bytes_per_parent,
         )
         self.cache_layout = self.cache_geometry.layout(local_capacity)
-        self._cache = cache_backend.CacheArena(
-            self.device,
-            self.cache_layout,
-            self.cache_geometry,
-            dtype=torch.bfloat16,
-        )
+        self._cache = CacheArena(self.device, self.cache_layout, self.cache_geometry)
         self._configure_cache_binding(self._cache.binding)
-        self._model.bind_cache_arena(self._cache)
         self.runner_config = RunnerConfig(
             max_batch_tokens=max_batch_size * self.prefill_chunk_size,
             prefill_chunk_size=self.prefill_chunk_size,
@@ -408,7 +324,9 @@ class DeepSeekV41CudaRunner(CudaRunner):
         for request_id in request_ids:
             self._media_features.pop(request_id, None)
 
-    def _media_embeddings(self, plan, slot, input_ids):
+    def _media_embeddings(
+        self, plan: BatchPlan, slot: int, input_ids: torch.Tensor
+    ) -> torch.Tensor | None:
         media = plan.media[slot]
         if media is None:
             return None
@@ -416,8 +334,8 @@ class DeepSeekV41CudaRunner(CudaRunner):
         end = start + input_ids.shape[1]
         overlaps = [
             (index, image)
-            for index, image in enumerate(media.images)
-            if image.start < end and start < image.start + len(image.types)
+            for index, image in enumerate(media)
+            if image.span[0] < end and start < sum(image.span)
         ]
         if not overlaps:
             return None
@@ -426,40 +344,44 @@ class DeepSeekV41CudaRunner(CudaRunner):
         )
         hidden = self._model.embed(input_ids)
         for index, image in overlaps:
-            key = media.digest, index
+            bitmap = image.image
+            if bitmap is None:
+                raise ValueError("DeepSeek vision requires image media")
+            height, width = bitmap.shape[:2]
+            n_h, n_w = height // 14, width // 14
+            rows, cols = (n_h + 2) // 3, (n_w + 2) // 3
+            if height % 14 or width % 14 or rows * (cols + 1) + 2 != image.span[1]:
+                raise ValueError(
+                    "DeepSeek image geometry does not match its placeholder span"
+                )
+            key = image.digest
             if index not in features:
                 cached = self._vision_feature_cache.get(key)
                 if cached is not None:
                     assert cached[0] is not None
                     features[index] = cached[0]
             if index not in features:
-                patches = torch.from_numpy(image.patches).to(
-                    self.device, dtype=torch.bfloat16
+                patches = (
+                    torch.from_numpy(image_patches(bitmap, 14))
+                    .to(self.device, dtype=torch.bfloat16)
+                    .reshape(-1, 3, 14, 14)
                 )
-                encoded = self._model.vision(patches, image.n_vit_h, image.n_vit_w)
-                encoded = self._model.aligner(encoded, image.n_vit_h, image.n_vit_w)
-                span = encoded.new_empty(len(image.types), encoded.shape[-1])
-                for kind, value in (
-                    (IMAGE, encoded),
-                    (IMAGE_START, self._model.image_start),
-                    (IMAGE_END, self._model.image_end),
-                    (IMAGE_NEW_LINE, self._model.image_newline),
-                ):
-                    indices = [
-                        i
-                        for i, token_type in enumerate(image.types)
-                        if token_type == kind
-                    ]
-                    span[indices] = value
+                encoded = self._model.vision(patches, n_h, n_w)
+                encoded = self._model.aligner(encoded, n_h, n_w)
+                span = encoded.new_empty(image.span[1], encoded.shape[-1])
+                span[0], span[-1] = self._model.image_start, self._model.image_end
+                body = span[1:-1].view(rows, cols + 1, -1)
+                body[:, :cols] = encoded.view(rows, cols, -1)
+                body[:, cols] = self._model.image_newline
                 (owned,) = self._vision_feature_cache.put(key, (span,))
                 assert owned is not None
                 features[index] = owned
             lower, upper = (
-                max(start, image.start),
-                min(end, image.start + len(image.types)),
+                max(start, image.span[0]),
+                min(end, sum(image.span)),
             )
             hidden[0, lower - start : upper - start] = features[index][
-                lower - image.start : upper - image.start
+                lower - image.span[0] : upper - image.span[0]
             ]
         return hidden
 
@@ -467,12 +389,6 @@ class DeepSeekV41CudaRunner(CudaRunner):
     def _checkpoint(model):
         path = resolve_model_path(model)
         return path, load_config(path)
-
-    @staticmethod
-    def _cache_backend():
-        from resin_models_cuda.deepseek_v41 import cache
-
-        return cache
 
     def _build_cache_geometry(self, args):
         boundary = self._model.prefill_boundary
@@ -494,7 +410,7 @@ class DeepSeekV41CudaRunner(CudaRunner):
                 raise ValueError(
                     "SWA replay requires producer KV/Engram and consumer DSpark taps"
                 )
-        return self._cache_backend().CacheGeometry.build(
+        return CacheGeometry.build(
             args,
             prefill_chunk_size=self.prefill_chunk_size,
             max_batch_size=self.max_batch_size,
@@ -529,12 +445,11 @@ class DeepSeekV41CudaRunner(CudaRunner):
             self._model,
             rank=self.tensor_parallel_rank,
             tensor_parallel_size=self.tensor_parallel_size,
-            device=self.device,
         )
 
     def _prepare_model_weights(self):
         self._model.prepare_weights(
-            self._allreduce.sum,
+            self.tensor_parallel.sum,
             expert_backend=self.expert_backend,
             max_tokens=max(
                 self.prefill_chunk_size,
@@ -805,9 +720,7 @@ class DeepSeekV41CudaRunner(CudaRunner):
             inputs["ep_valid_rows"] = shape[0]
         return inputs
 
-    def _new_decode_graph_step(
-        self, shape: GraphShape
-    ) -> CudaGraphStep | CudaGraphProgram:
+    def _new_decode_graph_step(self, shape: GraphShape) -> CudaGraphStep:
         if self.speculative_draft_tokens:
             return self._new_dspark_graph_step(shape)
         batch_size, graph_seq_len = shape
@@ -840,43 +753,14 @@ class DeepSeekV41CudaRunner(CudaRunner):
                 if self.parallel_groups is not None:
                     self._broadcast_tokens(output_ids)
 
-        def broadcast() -> None:
-            dist.broadcast(
-                output_ids,
-                src=0,
-                group=self.tensor_parallel.process_group,
-            )
-
         inputs = {"token_ids": token_ids, "positions": positions}
         if valid_rows is not None:
             inputs["ep_valid_rows"] = valid_rows
         inputs.update(self._cache.graph_device_inputs(cache))
         inputs.update(self._sampler.graph_inputs(sampling))
         self._graph_inputs[shape] = inputs
-        if self.parallel_groups is not None or not self.tensor_parallel.enabled:
-            return CudaGraphStep(
-                launch=launch,
-                inputs=inputs,
-                output=output_ids,
-                prepare=self._reset_model_state,
-            )
-        if self.cuda_graph_decode == "full":
-
-            def full_launch() -> None:
-                launch()
-                broadcast()
-
-            return CudaGraphStep(
-                launch=full_launch,
-                inputs=inputs,
-                output=output_ids,
-                prepare=self._reset_model_state,
-            )
-        return CudaGraphProgram(
-            regions=(
-                CudaGraphRegion("model", launch),
-                CudaGraphRegion("broadcast", broadcast, capture=False),
-            ),
+        return CudaGraphStep(
+            launch=launch,
             inputs=inputs,
             output=output_ids,
             prepare=self._reset_model_state,
@@ -1147,34 +1031,26 @@ class DeepSeekV41CudaRunner(CudaRunner):
                 if image_token_id in tokens:
                     raise ValueError("DeepSeek-V4.1 image tokens require image media")
                 continue
-            if not isinstance(media, DeepSeekV41Media):
-                raise TypeError("DeepSeekV41CudaRunner media must be DeepSeekV41Media")
-            if self._model.vision is None or media.image_token_id != image_token_id:
+            if self._model.vision is None:
                 raise ValueError(
                     "image media does not match the V4.1 vision checkpoint"
                 )
             existing = self._media_features.get(int(plan.sequence_ids[slot]))
-            if existing is not None:
-                cached_media = existing[0]
-                # Registered follower payloads keep their identity across plans.
-                # Direct callers may provide an equivalent owned payload.
-                if cached_media is not media and (
-                    cached_media.digest != media.digest
-                    or cached_media.token_ids != media.token_ids
-                    or cached_media.image_token_id != media.image_token_id
-                ):
-                    raise ValueError(
-                        "a live DeepSeek V4.1 sequence changed its media or prompt"
-                    )
-            start = int(plan.context_lengths[slot])
-            prompt_tokens = min(len(tokens), max(0, len(media.token_ids) - start))
-            if (
-                tuple(tokens[:prompt_tokens])
-                != media.token_ids[start : start + prompt_tokens]
+            if existing is not None and media_identity(existing[0]) != media_identity(
+                media
             ):
-                raise ValueError(
-                    "scheduled token does not match DeepSeekV41Media prompt"
+                raise ValueError("a live DeepSeek V4.1 sequence changed its media")
+            start = int(plan.context_lengths[slot])
+            expected = np.zeros(len(tokens), dtype=np.bool_)
+            for item in media:
+                lower, upper = (
+                    max(0, item.span[0] - start),
+                    min(len(tokens), sum(item.span) - start),
                 )
+                if lower < upper:
+                    expected[lower:upper] = True
+            if not np.array_equal(np.asarray(tokens) == image_token_id, expected):
+                raise ValueError("scheduled image token does not match its media span")
         return rows
 
     def _prefill_region_tokens(self, plan, rows):
@@ -1274,12 +1150,6 @@ class DeepSeekV41CudaRunner(CudaRunner):
                     src=groups.device_replica.source,
                     group=groups.device_replica.handle,
                 )
-        elif self.tensor_parallel.enabled:
-            dist.broadcast(
-                token_ids,
-                src=0,
-                group=self.tensor_parallel.process_group,
-            )
         return token_ids
 
     def _sample_target(
@@ -1423,7 +1293,7 @@ class DeepSeekV41CudaRunner(CudaRunner):
                         and candidate[1]
                         > int(np.max(plan.positions)) + self.speculative_draft_tokens
                         and self._cache.graph_can_fit_plan(
-                            prepared.cache_plan, candidate
+                            cast(PagedCachePlan, prepared.cache_plan), candidate
                         )
                     ),
                 )

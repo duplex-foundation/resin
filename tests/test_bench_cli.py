@@ -81,7 +81,7 @@ def test_capacity_only_probe_never_enters_capture_or_retained_cases(capsys):
 @pytest.mark.parametrize("value", [0, -1])
 def test_repeat_count_must_be_positive(value):
     args = bench.argument_parser().parse_args(
-        ["--model", "inkling2", "--repeats", str(value)]
+        ["--model", "inkling2-small", "--repeats", str(value)]
     )
     with pytest.raises(ValueError, match="repeats"):
         bench._configuration(args)
@@ -91,7 +91,7 @@ def test_resident_sweep_api_accepts_and_forwards_cli_repeat_options(monkeypatch)
     args = bench.argument_parser().parse_args(
         [
             "--model",
-            "inkling2",
+            "inkling2-small",
             "--repeats",
             "3",
             "--trace-after-sweep",
@@ -111,39 +111,12 @@ def test_resident_sweep_api_accepts_and_forwards_cli_repeat_options(monkeypatch)
     monkeypatch.setattr(bench, "_validate_configuration", validate)
     with pytest.raises(RuntimeError, match="CPU-only API boundary"):
         bench.run_benchmark(
-            "inkling2", "/unused", cases, parallelism=topology, **options
+            "inkling2-small", "/unused", cases, parallelism=topology, **options
         )
     assert checked[0]["repeats"] == 3
     assert checked[0]["trace_after_sweep"] is True
     assert checked[0]["trace_batch_sizes"] == [1, 8]
     assert checked[0]["capacity_probe_batch_sizes"] == [64]
-
-
-def test_fast_allreduce_reaches_runner_and_rejects_unsupported_models(monkeypatch):
-    from resin.bench import BenchCase
-
-    args = bench.argument_parser().parse_args(
-        ["--model", "inkling2", "--fast-allreduce"]
-    )
-    spec, cases, topology, options = bench._configuration(args)
-    monkeypatch.setattr(bench, "create_runner", lambda *args, **kwargs: kwargs)
-    runner_options = bench._runner(
-        spec.name,
-        "/checkpoint",
-        device="cuda:0",
-        groups=None,
-        cases=[BenchCase(**cases[0])],
-        options=options,
-        context_capacity=8192,
-    )
-    assert options["fast_allreduce"] is True
-    assert runner_options["fast_allreduce"] is True
-    assert topology.world_size == 2
-    args = bench.argument_parser().parse_args(
-        ["--model", "glm-5.3-flash", "--fast-allreduce"]
-    )
-    with pytest.raises(ValueError, match="does not support fast all-reduce"):
-        bench._configuration(args)
 
 
 @pytest.mark.parametrize("name", bench.MODEL_SPECS)
@@ -153,6 +126,7 @@ def test_model_defaults_build_valid_natural_sweeps(name):
     spec, cases, topology, options = bench._configuration(args)
     assert {case["phase"] for case in cases} == {"prefill", "decode"}
     assert topology.world_size == spec.world_size
+    assert spec.prefill_chunk_size == (4096 if spec.backend == "tpu" else 8192)
     assert options["draft_tokens"] == spec.draft_tokens
     assert "accepted_drafts" not in options
     assert options["balanced_experts"] is False
@@ -270,7 +244,7 @@ def test_paired_topologies_keep_allocation_and_independent_metadata(monkeypatch)
     monkeypatch.setattr(modal_bench, "_run_sweep", run)
     topology = dict(world_size=2, attn_tp=2, attn_dp=1, ep=2, cp=1)
     variants = [{"name": "EP2"}, {"name": "ETP2", "topology": {"ep": 1}}]
-    modal_bench.sweep_sequence.local("inkling2", [], topology, {}, variants)
+    modal_bench.sweep_sequence.local("inkling2-small", [], topology, {}, variants)
     assert [item[0]["ep"] for item in seen] == [2, 1]
     assert all(item[0]["attn_tp"] == 2 for item in seen)
     assert [item[1]["name"] for item in seen] == ["EP2", "ETP2"]
@@ -278,7 +252,7 @@ def test_paired_topologies_keep_allocation_and_independent_metadata(monkeypatch)
     assert topology["ep"] == 2
     with pytest.raises(ValueError, match="retain the GPU count"):
         modal_bench.sweep_sequence.local(
-            "inkling2",
+            "inkling2-small",
             [],
             topology,
             {},
@@ -291,7 +265,7 @@ def test_saved_custom_prompt_and_output_retention_are_forwarded():
     args = bench.argument_parser().parse_args(
         [
             "--model",
-            "inkling2",
+            "inkling2-small",
             "--prompt-source",
             "saved",
             "--prompt-corpus",
@@ -314,7 +288,7 @@ def test_phase_specific_sweeps_override_shared_values():
     args = bench.argument_parser().parse_args(
         [
             "--model",
-            "glm-5.3-flash",
+            "glm53-flash",
             "--context-lengths",
             "2048",
             "--batch-sizes",
@@ -345,7 +319,7 @@ def test_shared_sweep_options_remain_compatible():
     args = bench.argument_parser().parse_args(
         [
             "--model",
-            "glm-5.3-flash",
+            "glm53-flash",
             "--context-lengths",
             "1024,2048",
             "--batch-sizes",
@@ -369,7 +343,7 @@ def test_shared_sweep_options_remain_compatible():
 @pytest.mark.parametrize("ep,expert_tp", [(4, 1), (2, 2), (1, 4)])
 def test_glm_expert_tp_keeps_all_four_attention_replicas(ep, expert_tp):
     args = bench.argument_parser().parse_args(
-        ["--model", "glm-5.3-flash", "--ep", str(ep), "--attn-dp", "4"]
+        ["--model", "glm53-flash", "--ep", str(ep), "--attn-dp", "4"]
     )
     _, _, topology, _ = bench._configuration(args)
     assert topology.attn_dp == topology.world_size == 4
@@ -379,7 +353,7 @@ def test_glm_expert_tp_keeps_all_four_attention_replicas(ep, expert_tp):
 
 def test_glm_rejects_attention_replication_without_four_independent_drivers():
     args = bench.argument_parser().parse_args(
-        ["--model", "glm-5.3-flash", "--ep", "1", "--attn-dp", "2"]
+        ["--model", "glm53-flash", "--ep", "1", "--attn-dp", "2"]
     )
     with pytest.raises(ValueError, match="attention-DP=world size"):
         bench._configuration(args)
@@ -425,25 +399,17 @@ def test_invalid_options_fail_before_remote_dispatch(arguments, fragment, capsys
 @pytest.mark.parametrize("action", ["--download-only", "--publish-only"])
 def test_local_presets_have_no_modal_checkpoint_actions(action, capsys):
     with pytest.raises(SystemExit) as error:
-        bench.main(["--model", "ornith-1.0-35b", "--backend", "modal", action])
+        bench.main(["--model", "ornith10-35b-mlx", "--backend", "modal", action])
     assert error.value.code == 2
     assert "runs locally" in capsys.readouterr().err
 
 
-def test_local_preset_prefill_chunk_is_checked_before_loading(capsys):
-    with pytest.raises(SystemExit) as error:
-        bench.main(
-            [
-                "--model",
-                "ornith-1.0-35b",
-                "--checkpoint",
-                "/missing",
-                "--prefill-chunk-size",
-                "8192",
-            ]
-        )
-    assert error.value.code == 2
-    assert "4096-token chunks" in capsys.readouterr().err
+def test_local_preset_allows_explicit_prefill_chunk():
+    args = bench.argument_parser().parse_args(
+        ["--model", "ornith10-35b-mlx", "--prefill-chunk-size", "4096"]
+    )
+    _, _, _, options = bench._configuration(args)
+    assert options["prefill_chunk_size"] == 4096
 
 
 def test_local_requires_explicit_checkpoint(capsys):
@@ -589,9 +555,9 @@ def test_modal_download_is_cpu_only_and_uses_shared_registry(monkeypatch, capsys
         raise AssertionError("download cannot allocate a benchmark")
 
     monkeypatch.setattr(bench, "_configuration", cannot_allocate)
-    bench.main(["--model", "gemma4", "--backend", "modal", "--publish-only"])
+    bench.main(["--model", "gemma4-31b", "--backend", "modal", "--publish-only"])
     assert json.loads(capsys.readouterr().out) == {
-        "model": "gemma4",
+        "model": "gemma4-31b",
         "metadata_only": True,
     }
 
@@ -599,8 +565,11 @@ def test_modal_download_is_cpu_only_and_uses_shared_registry(monkeypatch, capsys
 @pytest.mark.parametrize(
     "arguments,fragment",
     [
-        (["--model", "inkling2", "--balanced-experts"], "balanced expert routing"),
-        (["--model", "qwen3_5", "--gpu", "B300"], "GPU-specific kernel"),
+        (
+            ["--model", "inkling2-small", "--balanced-experts"],
+            "balanced expert routing",
+        ),
+        (["--model", "qwen38-27b", "--gpu", "B300"], "GPU-specific kernel"),
     ],
 )
 def test_unsupported_model_options_fail_before_remote_allocation(
@@ -612,7 +581,7 @@ def test_unsupported_model_options_fail_before_remote_allocation(
     assert fragment in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("name", ["gpt-oss-20b", "gemma4"])
+@pytest.mark.parametrize("name", ["gpt-oss-20b", "gemma4-31b"])
 def test_model_graph_capacity_is_checked_before_remote_allocation(name, capsys):
     with pytest.raises(SystemExit) as error:
         bench.main(

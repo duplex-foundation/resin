@@ -15,12 +15,13 @@ use std::{
 };
 
 use axum::{
-    Router,
+    Json, Router,
     extract::DefaultBodyLimit,
     http::{HeaderMap, StatusCode},
     routing::{get, post},
 };
 use resin_core::logprobs::DEFAULT_MAX_TOP_LOGPROBS;
+use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
 pub use metrics::{
@@ -39,7 +40,7 @@ pub type TokenCounter =
     Arc<dyn Fn(ConversationRequest, oneshot::Sender<Result<usize, String>>) + Send + Sync>;
 
 /// Static configuration for HTTP route handlers.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct RouteConfig {
     /// Enable OpenAI API endpoints (/v1/responses, /v1/chat/completions, /v1/completions).
     pub enable_openai: bool,
@@ -58,6 +59,12 @@ pub struct RouteConfig {
 
     /// The hosting engine's shared limit on token-score alternatives.
     pub max_top_logprobs: u32,
+
+    /// Input types accepted by the configured recipe.
+    pub input_modalities: Vec<String>,
+
+    /// Maximum context length configured on the hosting engine.
+    pub context_length: u32,
 }
 
 impl Default for RouteConfig {
@@ -69,6 +76,8 @@ impl Default for RouteConfig {
             enable_priority_scheduling: false,
             routed_dp_size: 1,
             max_top_logprobs: DEFAULT_MAX_TOP_LOGPROBS,
+            input_modalities: vec!["text".into()],
+            context_length: 32768,
         }
     }
 }
@@ -82,6 +91,27 @@ struct AppState {
     routed_dp_size: usize,
     enable_priority_scheduling: bool,
     max_top_logprobs: u32,
+    input_modalities: Arc<[String]>,
+    context_length: u32,
+}
+
+/// Request fields echoed by response serializers. The engine owns the prompt.
+struct ResponseMetadata {
+    id: String,
+    model: String,
+    reasoning_effort: Option<String>,
+    temperature: f64,
+    top_p: f64,
+    max_output_tokens: Option<usize>,
+    logprobs: bool,
+    prompt_logprobs: bool,
+}
+
+type RequestError = (StatusCode, Json<Value>);
+type RequestResult<T> = Result<T, RequestError>;
+
+fn request_error(status: StatusCode, message: impl Into<String>, kind: &str) -> RequestError {
+    (status, Json(protocol::json_error(message, kind)))
 }
 
 impl AppState {
@@ -93,21 +123,34 @@ impl AppState {
     fn enqueue(
         &self,
         request: ConversationRequest,
-    ) -> Result<mpsc::Receiver<GenerationEvent>, (StatusCode, &'static str)> {
+        error_kind: &str,
+    ) -> RequestResult<(ResponseMetadata, mpsc::Receiver<GenerationEvent>)> {
+        let metadata = ResponseMetadata {
+            id: request.id.clone(),
+            model: request.model.clone(),
+            reasoning_effort: request.reasoning_effort.clone(),
+            temperature: request.temperature,
+            top_p: request.top_p,
+            max_output_tokens: request.max_output_tokens,
+            logprobs: request.logprobs,
+            prompt_logprobs: request.prompt_logprobs,
+        };
         let (events, receiver) = mpsc::channel(EVENT_QUEUE_CAPACITY);
         match self.jobs.try_send(GenerationJob {
             request,
             events,
             enqueued_at: Instant::now(),
         }) {
-            Ok(()) => Ok(receiver),
-            Err(mpsc::error::TrySendError::Full(_)) => Err((
+            Ok(()) => Ok((metadata, receiver)),
+            Err(mpsc::error::TrySendError::Full(_)) => Err(request_error(
                 StatusCode::TOO_MANY_REQUESTS,
                 "the inference request queue is full; retry later",
+                error_kind,
             )),
-            Err(mpsc::error::TrySendError::Closed(_)) => Err((
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(request_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "the inference engine is not running",
+                error_kind,
             )),
         }
     }
@@ -128,6 +171,8 @@ pub fn router(
         routed_dp_size: routes.routed_dp_size,
         enable_priority_scheduling: routes.enable_priority_scheduling,
         max_top_logprobs: routes.max_top_logprobs,
+        input_modalities: routes.input_modalities.into(),
+        context_length: routes.context_length,
     };
     let mut router = Router::new().route("/health", get(openai::health));
     if let Some(metrics) = metrics {

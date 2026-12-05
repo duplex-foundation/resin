@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -9,13 +10,6 @@ from typing import TYPE_CHECKING
 import numpy as np
 import torch
 import torch.distributed as dist
-from flashinfer.comm import (
-    AllReduceFusionPattern,
-    AllReduceFusionWorkspace,
-    allreduce_fusion,
-    create_allreduce_fusion_workspace,
-)
-from flashinfer.comm.mnnvl import TorchDistBackend
 from flashinfer.gemm import tinygemm_bf16
 from quack import rmsnorm
 from quack.rotary import apply_rotary
@@ -41,7 +35,7 @@ from resin.backend.cuda.graphs import (
     resolve_decode_graph_shapes,
 )
 from resin.backend.cuda.metrics import observe_execution
-from resin.backend.cuda.parallel import TensorParallelContext, TensorParallelLayout
+from resin.backend.cuda.parallel import TensorParallelContext
 from resin.backend.cuda.runner import (
     CudaRunner,
     capture_sampling_inputs,
@@ -59,22 +53,21 @@ from resin.models.gpt_oss.plan import (
     WINDOW_RETENTION_TOKENS,
     WINDOW_TABLE_WIDTH,
     AttentionBatch,
-    build_attention_batches,
+    build_attention_batch,
 )
 from resin_models_cuda.gpt_oss.checkpoint import (
     DEFAULT_MODEL,
     load_model,
     resolve_model_path,
 )
-from resin_models_cuda.gpt_oss.cutile import top4_softmax
 from resin_models_cuda.gpt_oss.model import MLP, TopKRouter
 from resin_models_cuda.gpt_oss.paged_kv import (
     DeviceAttentionBatch,
     PagedKvArena,
     context_parallel_query_batch,
+    decode_paged_attention_inputs,
     empty_decode_paged_attention_batch,
     paged_attention_graph_inputs,
-    paged_attention_host_inputs,
     stage_paged_attention_batch,
 )
 
@@ -85,7 +78,6 @@ if TYPE_CHECKING:
 
 _BF16_BYTES = 2
 _TINYGEMM_MAX_TOKENS = 128
-_AttentionBatches = tuple[tuple[AttentionBatch, ...], AttentionBatch | None]
 
 
 class _EmptyFa4AuxData:
@@ -111,15 +103,15 @@ class _EmptyFa4AuxData:
         return self
 
 
-def _register_empty_fa4_aux_data() -> None:
-    """Adapt FA4's empty auxiliary bundle to the CUTLASS JIT boundary."""
-
+def _load_fa4():
+    """Load FA4 and register its empty auxiliary bundle with CUTLASS."""
     from cutlass.base_dsl.runtime.jit_arg_adapters import JitArgAdapterRegistry
+    from flash_attn.cute import flash_attn_varlen_func
     from flash_attn.cute.utils import AuxData
 
-    if AuxData in JitArgAdapterRegistry.jit_arg_adapter_registry:
-        return
-    JitArgAdapterRegistry.register_jit_arg_adapter(AuxData)(_EmptyFa4AuxData)
+    if AuxData not in JitArgAdapterRegistry.jit_arg_adapter_registry:
+        JitArgAdapterRegistry.register_jit_arg_adapter(AuxData)(_EmptyFa4AuxData)
+    return flash_attn_varlen_func
 
 
 def plan_gpt_oss_kv_capacity(
@@ -180,7 +172,6 @@ class GptOssCudaRunner(CudaRunner):
     prefill_chunk_size = PREFILL_CHUNK_SIZE
     window_retention_tokens = WINDOW_RETENTION_TOKENS
     window_table_width = WINDOW_TABLE_WIDTH
-    default_vocab_size = 201_088
 
     def __init__(
         self,
@@ -189,38 +180,17 @@ class GptOssCudaRunner(CudaRunner):
         cache_parent_capacity: int | None = None,
         revision: str | None = None,
         device: str | torch.device,
-        dtype=None,
-        kernel_attention=None,
-        kernel_moe=None,
         cuda_graph_prefill: str = "breakable",
         cuda_graph_decode: str = "full",
         cuda_graph_decode_shapes: object = None,
-        tensor_parallel: TensorParallelContext | None = None,
         parallel_groups: ParallelGroups | None = None,
-        fast_allreduce: bool = True,
         gpu_memory_utilization: float = 0.95,
     ) -> None:
         if parallel_groups is not None:
-            if tensor_parallel is not None:
-                raise ValueError("pass either tensor_parallel or parallel_groups")
             self.parallelism_capabilities.validate(
                 parallel_groups.topology, model=self.model_label
             )
-            group = parallel_groups.attn_tp
-            tensor_parallel = TensorParallelContext(
-                TensorParallelLayout(rank=group.local_rank, size=group.size),
-                group.handle if group.size > 1 else None,
-            )
         self.parallel_groups = parallel_groups
-        if kernel_attention is None:
-            from flash_attn.cute import flash_attn_varlen_func
-
-            kernel_attention = flash_attn_varlen_func
-        if not callable(kernel_attention):
-            raise TypeError("kernel_attention must be callable")
-        if getattr(kernel_attention, "__module__", "").startswith("flash_attn."):
-            _register_empty_fa4_aux_data()
-
         if cache_parent_capacity is not None and (
             isinstance(cache_parent_capacity, bool)
             or not isinstance(cache_parent_capacity, int)
@@ -229,9 +199,10 @@ class GptOssCudaRunner(CudaRunner):
             raise ValueError("cache_parent_capacity must be a positive integer")
         if not 0.0 < gpu_memory_utilization < 1.0:
             raise ValueError("gpu_memory_utilization must be between zero and one")
-        self.tensor_parallel = tensor_parallel or TensorParallelContext()
-        self.tensor_parallel_rank = self.tensor_parallel.rank
-        self.tensor_parallel_size = self.tensor_parallel.size
+        self.tensor_parallel = TensorParallelContext.from_group(
+            parallel_groups.attn_tp if parallel_groups is not None else None
+        )
+        tensor_parallel_size = self.tensor_parallel.size
         super().__init__(
             device=device,
             label=self.model_label,
@@ -240,31 +211,17 @@ class GptOssCudaRunner(CudaRunner):
             cuda_graph_decode=cuda_graph_decode,
         )
 
-        self._fa4 = kernel_attention
         if torch.cuda.get_device_capability(self.device)[0] != 9:
             raise RuntimeError(
                 f"the {self.model_label} FA4 runner requires an SM90 GPU"
             )
-        resolved_dtype = torch.bfloat16 if dtype is None else dtype
-        if isinstance(resolved_dtype, str):
-            resolved_dtype = getattr(torch, resolved_dtype.removeprefix("torch."), None)
-        if resolved_dtype is not torch.bfloat16:
-            raise ValueError(
-                f"the {self.model_label} FA4 runner requires bfloat16 activations"
-            )
+        self._fa4 = _load_fa4()
 
         selected_model = DEFAULT_MODEL if model is None else model
-        self.model_path = resolve_model_path(
-            selected_model,
-            revision,
-            kernel_moe=kernel_moe,
-        )
+        self.model_path = resolve_model_path(selected_model, revision)
         self._model, self.config = load_model(
             self.model_path,
             device=self.device,
-            dtype=torch.bfloat16,
-            kernel_moe=kernel_moe,
-            tensor_parallel=self.tensor_parallel.layout,
             parallel_groups=parallel_groups,
         )
         self._configure_parallel_graphs(self._model, parallel_groups)
@@ -272,8 +229,8 @@ class GptOssCudaRunner(CudaRunner):
         args = self._model.args
         checkpoint_args = GptOssConfig.from_dict(self.config)
         expected_attention = (
-            checkpoint_args.num_attention_heads // self.tensor_parallel_size,
-            checkpoint_args.num_key_value_heads // self.tensor_parallel_size,
+            checkpoint_args.num_attention_heads // tensor_parallel_size,
+            checkpoint_args.num_key_value_heads // tensor_parallel_size,
             checkpoint_args.head_dim,
             self.sliding_window,
         )
@@ -296,31 +253,6 @@ class GptOssCudaRunner(CudaRunner):
         self.hidden_size = args.hidden_size
         self.vocab_size = args.vocab_size
         self.eos_token_id = self.config.get("eos_token_id")
-
-        self._allreduce_workspace: AllReduceFusionWorkspace | None = None
-        self.allreduce_backend = "local"
-        if self.tensor_parallel.enabled and fast_allreduce and parallel_groups is None:
-            self._allreduce_workspace = create_allreduce_fusion_workspace(
-                backend="auto",
-                world_size=self.tensor_parallel_size,
-                rank=self.tensor_parallel_rank,
-                max_token_num=self.prefill_chunk_size,
-                hidden_dim=self.hidden_size,
-                dtype=torch.bfloat16,
-                comm_backend=TorchDistBackend(group=self.tensor_parallel.process_group),
-                group=self.tensor_parallel.process_group,
-            )
-            self.allreduce_backend = self._allreduce_workspace.backend
-        elif self.tensor_parallel.enabled:
-            self.allreduce_backend = "nccl"
-
-        for layer in self._model.model.layers:
-            layer.self_attn.pack_qkv_projection()
-            # MNNVL's fused RMSNorm reads gamma in the communication tensor's
-            # dtype.
-            layer.input_layernorm.to(dtype=torch.bfloat16)
-            layer.post_attention_layernorm.to(dtype=torch.bfloat16)
-        self._model.model.norm.to(dtype=torch.bfloat16)
 
         self._full_layers = tuple(
             index
@@ -349,7 +281,7 @@ class GptOssCudaRunner(CudaRunner):
             free_memory,
             gpu_memory_utilization,
             attention_layers_per_group=len(self._full_layers),
-            tensor_parallel_size=self.tensor_parallel_size,
+            tensor_parallel_size=tensor_parallel_size,
         )
         local_capacity = capacity_plan.parent_capacity
         if cache_parent_capacity is not None:
@@ -360,16 +292,6 @@ class GptOssCudaRunner(CudaRunner):
                 capacity_tensor,
                 op=dist.ReduceOp.MIN,
                 group=parallel_groups.replica.handle,
-            )
-            local_capacity = int(capacity_tensor.item())
-        elif self.tensor_parallel.enabled:
-            capacity_tensor = torch.tensor(
-                local_capacity, dtype=torch.int64, device=self.device
-            )
-            dist.all_reduce(
-                capacity_tensor,
-                op=dist.ReduceOp.MIN,
-                group=self.tensor_parallel.process_group,
             )
             local_capacity = int(capacity_tensor.item())
         self.cache_parent_capacity = local_capacity
@@ -420,7 +342,7 @@ class GptOssCudaRunner(CudaRunner):
                 "decode": CudaGraphMode(
                     decode_graph_shapes,
                     self._new_decode_graph_step,
-                    self._decode_graph_capture_inputs,
+                    lambda shape: self._decode_graph_inputs(shape, capture=True),
                 )
             }
         )
@@ -477,30 +399,6 @@ class GptOssCudaRunner(CudaRunner):
             mode="prefill_attention",
         )
 
-    @classmethod
-    def _graph_capture_inputs(
-        cls, shape: GraphShape, vocab_size: int | None = None
-    ) -> dict[str, tuple]:
-        """Return valid synthetic decode inputs backed only by null page zero."""
-
-        batch_size, full_width = shape
-        vocab_size = cls.default_vocab_size if vocab_size is None else vocab_size
-        rows = tuple(range(batch_size))
-        zeros = (0,) * batch_size
-        return {
-            "token_ids": zeros,
-            "positions": zeros,
-            "token_indices": rows,
-            "sequence_indices": rows,
-            "full_page_table": (0,) * (batch_size * full_width),
-            "full_seqused_k": (1,) * batch_size,
-            "sliding_page_table": (0,) * (batch_size * cls.window_table_width),
-            "sliding_seqused_k": (1,) * batch_size,
-            "full_append_slots": rows,
-            "sliding_append_slots": rows,
-            **capture_sampling_inputs(batch_size, vocab_size, stochastic=True),
-        }
-
     def _after_cuda_graph_capture(self) -> None:
         # Capture writes synthetic K/V to parent zero, which the native
         # allocator permanently reserves. Restore its null-page contract
@@ -508,16 +406,37 @@ class GptOssCudaRunner(CudaRunner):
         self._kv.storage[:, :, 0].zero_()
         torch.cuda.synchronize(self.device)
 
-    def _decode_graph_capture_inputs(self, shape):
-        inputs = self._graph_capture_inputs(shape, self.vocab_size)
+    def _decode_graph_inputs(
+        self,
+        shape: GraphShape,
+        plan: BatchPlan | None = None,
+        batch: AttentionBatch | None = None,
+        *,
+        capture: bool = False,
+    ):
+        inputs = decode_paged_attention_inputs(shape, self.window_table_width, batch)
+        rows = shape[0]
+        if plan is None:
+            live_rows = rows if capture else 0
+            zeros = (0,) * rows
+            inputs.update(token_ids=zeros, positions=zeros)
+            inputs.update(
+                capture_sampling_inputs(rows, self.vocab_size, stochastic=True)
+            )
+        else:
+            live_rows = plan.num_sequences
+            padding = rows - live_rows
+            for name, values in (
+                ("token_ids", plan.token_ids),
+                ("positions", plan.positions),
+            ):
+                inputs[name] = np.pad(values, (0, padding)) if padding else values
+            inputs.update(
+                pad_sampling_inputs(self._sampler, plan, self.vocab_size, padding)
+            )
         if self.parallel_groups is not None:
-            inputs["ep_valid_rows"] = shape[0]
+            inputs["ep_valid_rows"] = live_rows
         return inputs
-
-    def _tensorize(
-        self, batch: AttentionBatch, staging: TensorStager, prefix: str
-    ) -> DeviceAttentionBatch:
-        return stage_paged_attention_batch(batch, staging, prefix)
 
     def _apply_yarn_rotary(self, hidden, cos, sin):
         """Apply the model's already-materialized YaRN cos/sin tensors."""
@@ -680,61 +599,32 @@ class GptOssCudaRunner(CudaRunner):
         partial = torch.mm(hidden, projection.weight.t(), out_dtype=torch.float32)
         if projection.bias is not None:
             partial.add_(projection.bias.float())
-        return partial
+        return self.tensor_parallel.sum(partial)
 
-    def _allreduce_residual_rmsnorm(
-        self,
+    @staticmethod
+    def _residual_rmsnorm(
         partial: Tensor,
         residual: Tensor,
         weight: Tensor,
         eps: float,
-        *,
-        reduce: bool = True,
     ) -> tuple[Tensor, Tensor]:
         if partial.numel() == 0:
             return partial, residual
-        workspace = (
-            self._allreduce_workspace
-            if reduce and partial.dtype == residual.dtype
-            else None
+        normalized, combined = rmsnorm(
+            partial.to(residual.dtype),
+            weight,
+            residual=residual,
+            eps=eps,
+            prenorm=True,
         )
-        if workspace is None:
-            reduced = self.tensor_parallel.sum(partial) if reduce else partial
-            reduced = reduced.to(residual.dtype)
-            normalized, combined = rmsnorm(
-                reduced,
-                weight,
-                residual=residual,
-                eps=eps,
-                prenorm=True,
-            )
-            return normalized, combined
-
-        shape = partial.shape
-        flat_partial = partial.reshape(-1, shape[-1])
-        flat_residual = residual.reshape(-1, shape[-1])
-        combined = torch.empty_like(flat_partial)
-        normalized = torch.empty_like(flat_partial)
-        allreduce_fusion(
-            input=flat_partial,
-            workspace=workspace,
-            pattern=AllReduceFusionPattern.kARResidualRMSNorm,
-            launch_with_pdl=False,
-            trigger_completion_at_end=True,
-            residual_in=flat_residual,
-            residual_out=combined,
-            norm_out=normalized,
-            rms_gamma=weight,
-            rms_eps=eps,
-        )
-        return normalized.view(shape), combined.view(shape)
+        return normalized, combined
 
     @staticmethod
     def _feed_forward(mlp: MLP, hidden: Tensor) -> Tensor:
         shape = hidden.shape
         flat = hidden.reshape(-1, shape[-1])
         if flat.shape[0] == 0:
-            getattr(mlp.experts, "forward_empty")()
+            mlp.experts.forward_empty()
             return hidden
         logits = _router_logits(mlp.router, flat)
         indices, weights = _route(mlp.router, logits)
@@ -747,18 +637,15 @@ class GptOssCudaRunner(CudaRunner):
         batch: DeviceAttentionBatch,
         *,
         context_parallel: ContextParallelTokens | None = None,
-        full_hidden: bool = False,
     ):
-        selected_tokens = token_ids.index_select(0, batch.token_indices)
-        selected_positions = positions.index_select(0, batch.token_indices)
         query_batch = None
         if context_parallel is not None:
-            selected_tokens = context_parallel.select(selected_tokens)
-            selected_positions = context_parallel.select(selected_positions)
+            token_ids = context_parallel.select(token_ids)
+            positions = context_parallel.select(positions)
             query_batch = context_parallel_query_batch(batch, context_parallel)
-        hidden = self._model.model.embed_tokens(selected_tokens).unsqueeze(0)
+        hidden = self._model.model.embed_tokens(token_ids).unsqueeze(0)
         position_embeddings = self._model.model.rotary_emb(
-            selected_positions.unsqueeze(0), hidden.dtype
+            positions.unsqueeze(0), hidden.dtype
         )
         layers = self._model.model.layers
         normalized = (
@@ -780,7 +667,7 @@ class GptOssCudaRunner(CudaRunner):
                 context_parallel=context_parallel,
                 query_batch=query_batch,
             )
-            normalized_mlp_input, hidden = self._allreduce_residual_rmsnorm(
+            normalized_mlp_input, hidden = self._residual_rmsnorm(
                 attention_out,
                 hidden,
                 layer.post_attention_layernorm.weight,
@@ -794,61 +681,42 @@ class GptOssCudaRunner(CudaRunner):
                 if layer_index + 1 < len(layers)
                 else self._model.model.norm
             )
-            normalized, hidden = self._allreduce_residual_rmsnorm(
+            normalized, hidden = self._residual_rmsnorm(
                 feed_forward_output,
                 hidden,
                 next_norm.weight,
                 next_norm.eps,
-                reduce=self.parallel_groups is None,
             )
         final_hidden = normalized.squeeze(0)
         if context_parallel is not None:
             final_hidden = context_parallel.gather(final_hidden)
-        return (
-            final_hidden
-            if full_hidden
-            else final_hidden.index_select(0, batch.last_token_indices)
-        )
+        return final_hidden
 
     def _new_decode_graph_step(self, shape: GraphShape) -> CudaGraphStep:
-        batch_size, full_width = shape
+        batch_size = shape[0]
 
         def empty(dtype, *shape):
             return torch.empty(shape, dtype=dtype, device=self.device)
 
         batch = empty_decode_paged_attention_batch(
-            self.device,
-            batch_size,
-            {
-                "full": (full_width, self.page_size),
-                "sliding": (self.window_table_width, self.page_size),
-            },
+            self.device, shape, self.window_table_width, self.page_size
         )
         token_ids = empty(torch.long, batch_size)
         positions = empty(torch.long, batch_size)
-        final_hidden = empty(torch.bfloat16, batch_size, self.hidden_size)
         output_ids = empty(torch.long, batch_size)
         valid_rows = (
             torch.empty((), dtype=torch.int32, device=self.device)
             if self.parallel_groups is not None
             else None
         )
-        sampling = (
-            self._sampler.empty(batch_size, self.device)
-            if hasattr(self._sampler, "empty")
-            else None
-        )
+        sampling = self._sampler.empty(batch_size, self.device)
 
         def launch() -> None:
             with self._parallel_graph_capacity(batch_size, valid_rows=valid_rows):
                 hidden = self._forward_batch(token_ids, positions, batch)
-                final_hidden.index_copy_(0, batch.sequence_indices, hidden)
-                logits = self._model.lm_head(final_hidden)
+                logits = self._model.lm_head(hidden)
                 self._graph_logits[shape] = logits
-                if sampling is None:
-                    self._sampler(logits, out=output_ids)
-                else:
-                    self._sampler.sample_tensors(logits, sampling, out=output_ids)
+                self._sampler.sample_tensors(logits, sampling, out=output_ids)
                 groups = self.parallel_groups
                 if groups is not None and groups.device_replica.size > 1:
                     groups.distributed.broadcast(
@@ -861,11 +729,10 @@ class GptOssCudaRunner(CudaRunner):
             "token_ids": token_ids,
             "positions": positions,
             **paged_attention_graph_inputs(batch),
+            **self._sampler.graph_inputs(sampling),
         }
         if valid_rows is not None:
             inputs["ep_valid_rows"] = valid_rows
-        if sampling is not None:
-            inputs.update(self._sampler.graph_inputs(sampling))
         return CudaGraphStep(
             inputs=inputs,
             output=output_ids,
@@ -881,14 +748,9 @@ class GptOssCudaRunner(CudaRunner):
     ) -> ForwardOutput | None:
         if not self._cuda_graph_mode_enabled("decode"):
             return None
-        rows = len(plan.sequence_ids)
-        full = host.group("full")
-        sliding = host.group("sliding")
-        if (
-            host.phase != BatchPhase.DECODE
-            or host.query_lengths != (1,) * rows
-            or sliding.width != self.window_table_width
-        ):
+        rows = plan.num_sequences
+        full, sliding = host.groups
+        if host.phase != BatchPhase.DECODE or sliding.width != self.window_table_width:
             raise GraphInputError("plan is not a fixed-shape decode batch")
         if shape is None:
             shape = self._select_cuda_graph(
@@ -899,43 +761,9 @@ class GptOssCudaRunner(CudaRunner):
             )
         if shape is None:
             return None
-        inputs = {
-            "token_ids": plan.token_ids,
-            "positions": plan.positions,
-            **paged_attention_host_inputs(
-                host,
-                {"full": shape[1], "sliding": self.window_table_width},
-            ),
-        }
-        if self.parallel_groups is not None:
-            inputs["ep_valid_rows"] = rows
-        padding = shape[0] - rows
-        if padding:
-            for name in ("token_ids", "positions"):
-                inputs[name] = np.pad(inputs[name], (0, padding))
-            inactive_rows = np.arange(rows, shape[0], dtype=np.int64)
-            for name in ("token_indices", "sequence_indices"):
-                inputs[name] = np.concatenate((inputs[name], inactive_rows))
-            for name, width in (
-                ("full", shape[1]),
-                ("sliding", self.window_table_width),
-            ):
-                inputs[f"{name}_page_table"] = np.pad(
-                    inputs[f"{name}_page_table"], (0, padding * width)
-                )
-                inputs[f"{name}_seqused_k"] = np.pad(
-                    inputs[f"{name}_seqused_k"], (0, padding), constant_values=1
-                )
-                # Parent zero is reserved. Distinct offsets keep inactive
-                # writes from racing while leaving every live page untouched.
-                inputs[f"{name}_append_slots"] = np.concatenate(
-                    (inputs[f"{name}_append_slots"], inactive_rows)
-                )
-        if hasattr(self._sampler, "host_inputs"):
-            inputs.update(
-                pad_sampling_inputs(self._sampler, plan, self.vocab_size, padding)
-            )
-        output = self._run_cuda_graph("decode", shape, inputs)
+        output = self._run_cuda_graph(
+            "decode", shape, self._decode_graph_inputs(shape, plan, host)
+        )
         return format_output(
             self._graph_logits[shape],
             output if plan.needs_logprobs else output[:rows],
@@ -948,94 +776,56 @@ class GptOssCudaRunner(CudaRunner):
             raise RuntimeError("explicit rank groups require forward_distributed")
         return self._forward_plan(plan)
 
-    def _attention_batches(self, plan: BatchPlan) -> _AttentionBatches:
-        prefill_batches, decode_batch = build_attention_batches(plan, self.cache_layout)
-        host_batches = prefill_batches + (
-            () if decode_batch is None else (decode_batch,)
-        )
-        covered = {index for batch in host_batches for index in batch.sequence_indices}
-        if covered != set(range(len(plan.sequence_ids))):
-            raise ValueError(
-                "native attention batches do not cover every plan sequence"
-            )
-        return prefill_batches, decode_batch
-
     def _forward_plan(
         self,
         plan: BatchPlan,
         *,
         use_graph=True,
-        prepared: _AttentionBatches | None = None,
+        prepared: AttentionBatch | None = None,
     ) -> ForwardOutput:
         self._check_cuda_graphs(plan.phase)
-        host_positions = plan.positions
-
-        prefill_batches, decode_batch = (
-            self._attention_batches(plan) if prepared is None else prepared
+        host = (
+            build_attention_batch(plan, self.cache_layout)
+            if prepared is None
+            else prepared
         )
+        prefill = plan.phase == BatchPhase.PREFILL
 
         with self._cuda_failure:
-            if use_graph and not prefill_batches and decode_batch is not None:
-                graph_output = self._graph_forward(plan, decode_batch)
+            if use_graph and not prefill:
+                graph_output = self._graph_forward(plan, host)
                 if graph_output is not None:
                     return graph_output
 
             staging = TensorStager(self.device)
             token_ids = staging.device("token_ids", plan.token_ids, torch.long)
-            positions = staging.device("positions", host_positions, torch.long)
-            final_hidden = torch.empty(
-                len(plan.sequence_ids),
-                self.hidden_size,
-                dtype=torch.bfloat16,
-                device=self.device,
-            )
-            prompt_hidden = (
-                torch.empty(
-                    (len(plan.token_ids), self.hidden_size),
-                    dtype=torch.bfloat16,
-                    device=self.device,
-                )
-                if plan.needs_prompt_logprobs
-                else None
-            )
+            positions = staging.device("positions", plan.positions, torch.long)
+            batch = stage_paged_attention_batch(host, staging)
             with torch.inference_mode():
-                with self._prefill_graphs():
-                    for index, host_batch in enumerate(prefill_batches):
-                        batch = self._tensorize(host_batch, staging, f"prefill.{index}")
-                        groups = self.parallel_groups
-                        context_parallel = None
-                        if groups is not None and groups.cp.size > 1:
-                            context_parallel = ContextParallelTokens(
-                                host_batch.query_lengths,
-                                groups.cp,
-                                device=self.device,
-                                distributed=groups.distributed,
-                            )
-                        last_hidden = self._forward_batch(
-                            token_ids,
-                            positions,
-                            batch,
-                            context_parallel=context_parallel,
-                            full_hidden=prompt_hidden is not None,
-                        )
-                        if prompt_hidden is not None:
-                            prompt_hidden.index_copy_(
-                                0, batch.token_indices, last_hidden
-                            )
-                            last_hidden = last_hidden.index_select(
-                                0, batch.last_token_indices
-                            )
-                        final_hidden.index_copy_(0, batch.sequence_indices, last_hidden)
-                if decode_batch is not None:
-                    batch = self._tensorize(decode_batch, staging, "decode")
-                    last_hidden = self._forward_batch(token_ids, positions, batch)
-                    final_hidden.index_copy_(0, batch.sequence_indices, last_hidden)
-                logits = self._model.lm_head(final_hidden)
+                groups = self.parallel_groups
+                context_parallel = None
+                if prefill and groups is not None and groups.cp.size > 1:
+                    context_parallel = ContextParallelTokens(
+                        host.query_lengths,
+                        groups.cp,
+                        device=self.device,
+                        distributed=groups.distributed,
+                    )
+                with self._prefill_graphs() if prefill else nullcontext():
+                    hidden = self._forward_batch(
+                        token_ids, positions, batch, context_parallel=context_parallel
+                    )
                 scores = (
-                    prompt_scores(plan, prompt_hidden, self._model.lm_head)
-                    if prompt_hidden is not None
+                    prompt_scores(plan, hidden, self._model.lm_head)
+                    if plan.needs_prompt_logprobs
                     else None
                 )
+                if prefill:
+                    last = staging.device(
+                        "last_token_indices", plan.token_indptr[1:] - 1, torch.long
+                    )
+                    hidden = hidden.index_select(0, last)
+                logits = self._model.lm_head(hidden)
 
             tokens = self._sampler(logits, plan)
             groups = getattr(self, "parallel_groups", None)
@@ -1049,17 +839,17 @@ class GptOssCudaRunner(CudaRunner):
 
     def validate_distributed(
         self, plan: BatchPlan | None, context: StepContext
-    ) -> _AttentionBatches:
+    ) -> AttentionBatch:
         """Prepare rank-local attention metadata before the readiness vote."""
 
         if self.parallel_groups is None or context.groups is not self.parallel_groups:
             raise ValueError("distributed step groups do not match this runner")
         if context.phase not in (BatchPhase.PREFILL, BatchPhase.DECODE):
             raise ValueError("GPT-OSS plan phase must be prefill or decode")
-        prepared: _AttentionBatches = ((), None)
         if plan is None:
             if context.num_sequences or context.num_tokens:
                 raise ValueError("a nonempty replica requires a batch plan")
+            prepared = AttentionBatch(context.phase, (), ())
         else:
             if (
                 plan.phase != context.phase
@@ -1067,12 +857,7 @@ class GptOssCudaRunner(CudaRunner):
                 or len(plan.token_ids) != context.num_tokens
             ):
                 raise ValueError("distributed step metadata does not match the plan")
-            prepared = self._attention_batches(plan)
-            prefills, decode = prepared
-            if len(prefills) + (decode is not None) != 1:
-                raise ValueError(
-                    "distributed GPT-OSS requires one packed attention batch"
-                )
+            prepared = build_attention_batch(plan, self.cache_layout)
         # Worker readiness votes on validation errors before any rank enters
         # a graph-selection collective or launches captured expert exchanges.
         self._check_cuda_graphs(context.phase)
@@ -1086,7 +871,7 @@ class GptOssCudaRunner(CudaRunner):
         plan: BatchPlan | None,
         context: StepContext,
         *,
-        prepared: _AttentionBatches | None = None,
+        prepared: AttentionBatch | None = None,
     ) -> ForwardOutput | None:
         """Run one packed batch, or join its expert layers without KV work."""
 
@@ -1095,22 +880,20 @@ class GptOssCudaRunner(CudaRunner):
         )
         with self._cuda_failure:
             if context.phase == BatchPhase.DECODE:
-                host = prepared[1]
                 shape = self._select_distributed_cuda_graph(
                     "decode",
                     context,
                     required_shape=(
                         context.num_sequences,
-                        0 if host is None else host.group("full").width,
+                        0 if plan is None else prepared.groups[0].width,
                     ),
                 )
                 if shape is not None:
                     if plan is not None:
-                        assert host is not None
-                        return self._graph_forward(plan, host, shape=shape)
-                    inputs = self._decode_graph_capture_inputs(shape)
-                    inputs["ep_valid_rows"] = 0
-                    self._run_cuda_graph("decode", shape, inputs)
+                        return self._graph_forward(plan, prepared, shape=shape)
+                    self._run_cuda_graph(
+                        "decode", shape, self._decode_graph_inputs(shape)
+                    )
                     return None
             if context.phase == BatchPhase.PREFILL:
                 with self._distributed_prefill_graphs(context):
@@ -1131,7 +914,7 @@ class GptOssCudaRunner(CudaRunner):
 
     def _forward_experts_empty(self):
         for layer in self._model.model.layers:
-            getattr(layer.mlp.experts, "forward_empty")()
+            layer.mlp.experts.forward_empty()
 
 
 def _router_logits(router: TopKRouter, hidden: Tensor) -> Tensor:
@@ -1159,6 +942,8 @@ def _route(router: TopKRouter, logits: Tensor) -> tuple[Tensor, Tensor]:
         indices = router.balanced_routing.indices(logits, router.top_k)
         return indices, torch.softmax(logits.gather(1, indices), dim=-1)
     if router.top_k == 4 and logits.shape[-1] in (32, 128):
+        from resin_models_cuda.gpt_oss.routing import top4_softmax
+
         return top4_softmax(logits)
     values, indices = torch.topk(logits, router.top_k, dim=-1, sorted=True)
     return indices, torch.softmax(values, dim=-1)

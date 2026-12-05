@@ -2,8 +2,8 @@
 
 `Qwen35MlxRunner` serves dense and MoE Qwen3.5 checkpoints through Resin's
 Engine on one Apple Silicon GPU. It supports tied embeddings, paged attention,
-chunked prefill, prefix reuse, overlapping decode and image input. Speculative
-and MTP decoding are not supported.
+chunked prefill, prefix reuse, overlapping decode, image input, and optional
+speculation with the checkpoint's bundled MTP head.
 
 ## Run locally
 
@@ -14,23 +14,26 @@ checkpoint, pinned to revision `87e768fbfa03994095f3d14527c80c5ae70c5758`:
 ```bash
 QWEN_CHECKPOINT="$(uv run hf download mlx-community/Qwen3.5-0.8B-8bit \
   --revision 87e768fbfa03994095f3d14527c80c5ae70c5758 --quiet)"
-uv run scripts/mlx_serve.py --model qwen3.5-0.8b-mlx --checkpoint "$QWEN_CHECKPOINT"
+uv run scripts/mlx_serve.py --model qwen35-08b-mlx --checkpoint "$QWEN_CHECKPOINT"
 ```
 
 This uses Hugging Face's normal cache, respecting `HF_HOME` and `HF_HUB_CACHE`.
 The 1.00 GB safetensors file contains packed affine language weights and BF16
 vision weights. Loading preserves the packed weights and metadata; it does not
-require a BF16 language checkpoint or startup requantization. The preset uses an
-8,192-token context and at most four requests; `--context-length` and
-`--max-batch-size` override those limits.
+require a BF16 language checkpoint or startup requantization. The preset allows
+at most four concurrent requests; `--max-batch-size` overrides this limit.
 
 The loader also accepts original BF16 Hugging Face checkpoints, including
 per-expert or fused MoE tensors, and quantizes language weights to 8-bit affine
 weights with group size 64. For
 [`ornith-ai/Ornith-1.0-35B`](https://huggingface.co/ornith-ai/Ornith-1.0-35B),
 use revision `5df2ed3f675c7beaa490328cc70bb573b65fb660` and the
-`ornith-1.0-35b` preset. That preset serves text only and requires substantially
+`ornith10-35b-mlx` preset. That preset serves text only and requires substantially
 more memory than the 0.8B model.
+
+Both presets default to the checkpoint's 262,144-token context ceiling;
+`--context-length` can lower it. The device's cache budget determines how much
+context can actually be served.
 
 Building the native extension requires Xcode's C++ and Metal command-line tools
 and CMake 3.25 or newer. Build and runtime use MLX 0.32.4 because the extension
@@ -54,6 +57,30 @@ The runner compiles the per-frame encoder by default; pass
 and frame slicing stay outside compilation. Upstream Split operations need
 concrete sizes, so compiled functions cache by shape; this does not promise one
 trace across image sizes. Startup warms one canonical grid with zero patches.
+
+## Optional MTP speculation
+
+`qwen35-08b-mtp-mlx` uses the original Qwen 0.8B checkpoint, including its
+MTP weights, and defaults to one draft. `qwen38-27b-mlx` uses the original
+27B checkpoint and defaults to two drafts; loading its BF16 checkpoint and
+serving the 8-bit weights require substantially more unified memory. Override
+with `--draft-tokens`, or use `--draft-tokens 0` for target-only decoding.
+The existing 0.8B prequantized preset stays target-only and doesn't include
+MTP weights.
+
+```bash
+QWEN_MTP="$(uv run hf download Qwen/Qwen3.5-0.8B \
+  --revision 2fc06364715b967f1860aea9cf38778875588b17 --quiet)"
+uv run scripts/mlx_serve.py --model qwen35-08b-mtp-mlx --checkpoint "$QWEN_MTP"
+```
+
+MLX verifies the anchor and drafts in one target forward, and reconstructs
+DeltaNet state for the accepted prefix without repeating the projections or
+MLP. Overlapped text decode keeps the next anchor and its position on the GPU;
+image rows, requested logprobs, and state checkpoint steps run synchronously.
+FP32 tests match greedy and seeded target-only outputs. In BF16, different
+GEMM shapes can round near-ties differently. Throughput depends on the model,
+context, and draft acceptance; MTP is not necessarily faster on the 0.8B.
 
 ## Runtime
 
@@ -137,7 +164,7 @@ Use the shared benchmark entry point for local Engine curves, following the
 [benchmark guide](../../../../docs/benchmarks.md):
 
 ```bash
-uv run scripts/bench.py --model qwen3.5-0.8b-mlx --backend local \
+uv run scripts/bench.py --model qwen35-08b-mlx --backend local \
   --checkpoint "$QWEN_CHECKPOINT" --context-lengths 4096,8192 \
   --decode-batch-sizes 1,2,4 --output artifacts/qwen35.jsonl --plot
 ```

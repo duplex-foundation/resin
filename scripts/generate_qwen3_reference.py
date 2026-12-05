@@ -19,6 +19,7 @@ import os
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 REVISION = "9216db5781bf21249d130ec9da846c4624c16137"
 REPO = "Qwen/Qwen3-32B"
@@ -67,7 +68,8 @@ def _bind_numa() -> None:
         return
     node = Path("/sys/devices/system/node/node1/cpulist").read_text()
     allowed = _parse_cpulist(node)
-    if os.sched_getaffinity(0) <= allowed:
+    getaffinity = getattr(os, "sched_getaffinity", None)
+    if getaffinity is not None and getaffinity(0) <= allowed:
         os.environ["RESIN_NUMA_BOUND"] = "1"
         return
     os.environ["RESIN_NUMA_BOUND"] = "1"
@@ -101,7 +103,7 @@ def _verify_checkpoint(model_dir: Path) -> None:
             raise SystemExit(f"{local} does not match {REPO}@{REVISION} {name}")
 
 
-def _ids(value: object) -> list[int]:
+def _ids(value: Any) -> list[int]:
     if hasattr(value, "input_ids"):
         value = value.input_ids
     if hasattr(value, "tolist"):
@@ -112,7 +114,7 @@ def _ids(value: object) -> list[int]:
 
 
 def _wikitext_ids(tokenizer) -> list[int]:
-    import pyarrow.parquet as pq
+    import pyarrow.parquet as pq  # ty: ignore[unresolved-import]
     from huggingface_hub import hf_hub_download
 
     path = hf_hub_download(
@@ -334,6 +336,7 @@ def _run(args: argparse.Namespace) -> None:
     out = Path(args.out)
     _verify_checkpoint(model_dir)
     tokenizer = AutoTokenizer.from_pretrained(model_dir, local_files_only=True)
+    assert tokenizer is not None
     # The joined test split is longer than the tokenizer's warning threshold.
     tokenizer.model_max_length = 10**9
     stream = _wikitext_ids(tokenizer)

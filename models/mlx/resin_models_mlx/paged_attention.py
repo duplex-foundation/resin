@@ -20,6 +20,8 @@ from pathlib import Path
 
 import mlx.core as mx
 
+from resin_models_mlx.metal import constant
+
 PARTITION_TOKENS = 512
 # Below this many rows, half-size partitions keep more GPU cores busy.
 SMALL_BATCH_ROWS = 4
@@ -32,6 +34,7 @@ _HEADS_PER_THREADGROUP = 4
 _HEAD_DIMENSIONS_PER_THREADGROUP = 512
 # Metal guarantees 32 KiB of threadgroup memory.
 _THREADGROUP_BYTES = 32 * 1024
+_MIN_METADATA_ROWS = 8
 
 # The preprocessor selects declarations outside the generated entrypoint and
 # the same body inside it; the native metallib includes this header too.
@@ -40,9 +43,9 @@ _SOURCE = "#define RESIN_ATTENTION_BODY\n" + _HEADER + "\n#undef RESIN_ATTENTION
 
 
 @cache
-def _kernel():
+def _kernel(relative_bias: bool):
     return mx.fast.metal_kernel(
-        name="resin_paged_decode_attention",
+        name="resin_paged_decode_attention" + ("_relative" if relative_bias else ""),
         input_names=[
             "queries",
             "current_keys",
@@ -50,11 +53,12 @@ def _kernel():
             "units",
             "pages",
             "lengths",
+            *(["bias"] if relative_bias else []),
             "geometry",
             "scale",
         ],
         output_names=["partial", "maxima", "sums"],
-        source=_SOURCE,
+        source=("#define RESIN_RELATIVE_BIAS\n" if relative_bias else "") + _SOURCE,
         header=_HEADER,
     )
 
@@ -68,6 +72,7 @@ def paged_decode_attention(
     lengths: mx.array,
     layer: int,
     scale: float,
+    skip: int = 0,
 ) -> mx.array:
     """Attend one new token per row over paged history plus itself.
 
@@ -75,22 +80,34 @@ def paged_decode_attention(
     ``current_values`` are ``[rows, kv_heads, head_dim]``; ``units`` is the
     arena viewed as ``[units, 2, page, kv_heads * head_dim]``; ``pages`` is
     ``[rows, blocks]`` int32 base units, offset by ``layer``; ``lengths`` is the
-    int32 history length of each row. Returns ``[rows, heads, head_dim]``.
+    int32 history length of each row. History before ``skip`` is not read.
+    Returns ``[rows, heads, head_dim]``.
     """
+    return _merge_output(
+        *_decode_partitions(
+            queries,
+            current_keys,
+            current_values,
+            units,
+            pages,
+            lengths,
+            layer,
+            scale,
+            skip,
+        ),
+        dtype=queries.dtype,
+    )
 
-    rows, heads, head_dim = queries.shape
-    kv_heads = current_keys.shape[1]
-    page = units.shape[2]
-    if heads % kv_heads:
-        raise ValueError("query heads must be a multiple of KV heads")
-    if head_dim % 32:
-        raise ValueError("paged decode attention needs head_dim divisible by 32")
+
+def _decode_partitions(
+    queries, current_keys, current_values, units, pages, lengths, layer, scale, skip
+):
     # Bind sparse cache reads without charging the entire arena to MLX's
     # command-buffer packing heuristic. Other geometries retain the same body.
     if (
-        rows > 0
-        and (heads, kv_heads, head_dim, page) == (8, 2, 256, 128)
-        and units.ndim == 4
+        queries.shape[0] > 0
+        and queries.shape[1:] == (8, 256)
+        and current_keys.shape[1] == 2
         and units.shape[0] > 0
         and units.shape[1:] == (2, 128, 512)
         and queries.dtype
@@ -104,19 +121,119 @@ def paged_decode_attention(
     ):
         from resin_models_mlx._native_cache import _paged_attention_partials
 
-        return _merge_output(
-            *_paged_attention_partials(
-                queries,
-                current_keys,
-                current_values,
-                units,
-                pages,
-                lengths,
-                layer,
-                scale,
-            ),
-            dtype=queries.dtype,
+        return _paged_attention_partials(
+            queries,
+            current_keys,
+            current_values,
+            units,
+            pages,
+            lengths,
+            layer,
+            scale,
+            skip,
         )
+    return _paged_partitions(
+        queries,
+        current_keys,
+        current_values,
+        units,
+        pages,
+        lengths,
+        layer,
+        scale,
+        skip=skip,
+    )
+
+
+def paged_block_attention(
+    queries: mx.array,
+    keys: mx.array,
+    values: mx.array,
+    units: mx.array,
+    pages: mx.array,
+    lengths: mx.array,
+    layer: int,
+    scale: float,
+    skip: int = 0,
+    prior: tuple[mx.array, mx.array] | None = None,
+) -> mx.array:
+    """Attend over paged history and each query's causal prefix of unwritten K/V.
+
+    Each token reads history and its own key as one row of the decode kernel.
+    A separate partition accounts for the earlier unwritten keys and is merged
+    with the paged partitions by log-sum-exp.
+    """
+    rows, tokens, heads, head_dim = queries.shape
+    kv_heads = keys.shape[2]
+    flat = rows * tokens
+    flat_pages = mx.repeat(pages[:rows], tokens, axis=0)
+    flat_lengths = mx.repeat(lengths[:rows], tokens, axis=0)
+    if flat < _MIN_METADATA_ROWS:
+        # Avoid compiling a second GPU kernel ABI for constant-space metadata.
+        padding = _MIN_METADATA_ROWS - flat
+        flat_pages = mx.concatenate(
+            [flat_pages, mx.zeros((padding, pages.shape[1]), pages.dtype)]
+        )
+        flat_lengths = mx.concatenate(
+            [flat_lengths, mx.zeros((padding,), lengths.dtype)]
+        )
+    partitions = _decode_partitions(
+        queries.reshape(flat, heads, head_dim),
+        keys.reshape(flat, kv_heads, head_dim),
+        values.reshape(flat, kv_heads, head_dim),
+        units,
+        flat_pages,
+        flat_lengths,
+        layer,
+        scale,
+        skip,
+    )
+    if prior is not None:
+        keys = mx.concatenate([prior[0], keys], axis=1)
+        values = mx.concatenate([prior[1], values], axis=1)
+    if keys.shape[1] > 1:
+        earlier = _earlier_partition(scale)(queries, keys, values)
+        partitions = tuple(
+            mx.concatenate([a, b], axis=2)
+            for a, b in zip(partitions, earlier, strict=True)
+        )
+    return _merge_output(*partitions, dtype=queries.dtype).reshape(
+        rows, tokens, heads, head_dim
+    )
+
+
+@cache
+def _earlier_partition(scale: float):
+    return mx.compile(partial(_earlier_block_partition, scale=scale))
+
+
+def _earlier_block_partition(queries, keys, values, *, scale):
+    rows, tokens, heads, head_dim = queries.shape
+    prior = keys.shape[1] - tokens
+    shared = heads // keys.shape[2]
+    query = queries.astype(mx.float32).transpose(0, 2, 1, 3) * scale
+    key = mx.repeat(keys.astype(mx.float32), shared, axis=2).transpose(0, 2, 3, 1)
+    value = mx.repeat(values.astype(mx.float32), shared, axis=2).transpose(0, 2, 1, 3)
+    scores = query @ key
+    earlier = mx.arange(prior + tokens)[None, :] < (prior + mx.arange(tokens))[:, None]
+    scores = mx.where(earlier, scores, -mx.inf)
+    peak = scores.max(axis=-1, keepdims=True)
+    weights = mx.where(earlier, mx.exp(scores - mx.where(earlier, peak, 0.0)), 0.0)
+    return (
+        (weights @ value)
+        .transpose(0, 2, 1, 3)
+        .reshape(rows * tokens, heads, 1, head_dim),
+        peak.transpose(0, 2, 1, 3).reshape(rows * tokens, heads, 1),
+        weights.sum(axis=-1).transpose(0, 2, 1).reshape(rows * tokens, heads, 1),
+    )
+
+
+@cache
+def _head_group(heads: int, kv_heads: int, head_dim: int) -> int:
+    if heads % kv_heads:
+        raise ValueError("query heads must be a multiple of KV heads")
+    if head_dim % 32:
+        raise ValueError("paged decode attention needs head_dim divisible by 32")
     # Each threadgroup serves an equal share of the query heads of a KV head.
     shared = heads // kv_heads
     # The cross-simdgroup reduction stores float maxima, sums and outputs.
@@ -129,14 +246,41 @@ def paged_decode_attention(
     ]
     if not fits:
         raise ValueError(f"head_dim {head_dim} exceeds paged decode threadgroup memory")
-    group = max(fits)
-    head_groups = shared // group
-    longest = pages.shape[1] * page + 1
-    wide_head = head_dim >= 256
-    part = PARTITION_TOKENS // (2 if rows < SMALL_BATCH_ROWS and not wide_head else 1)
-    prefetch = 1 if wide_head else PREFETCH
-    partitions = -(-longest // part)
-    outputs, maxima, sums = _kernel()(
+    return max(fits)
+
+
+def _paged_partitions(
+    queries,
+    current_keys,
+    current_values,
+    units,
+    pages,
+    lengths,
+    layer,
+    scale,
+    *,
+    bias=None,
+    longest=None,
+    skip=0,
+):
+    rows, heads, head_dim = queries.shape
+    kv_heads = current_keys.shape[1]
+    group = _head_group(heads, kv_heads, head_dim)
+    if bias is None:
+        wide_head = head_dim >= 256
+        part = PARTITION_TOKENS // (
+            2 if rows < SMALL_BATCH_ROWS and not wide_head else 1
+        )
+        prefetch = 1 if wide_head else PREFETCH
+        longest = pages.shape[1] * units.shape[2] + 1
+    else:
+        # Relative attention reads only the retained window, one key at a time.
+        part, prefetch = 256, 1
+        assert longest is not None
+    partitions = max(1, -(-longest // part))
+    limit = bias.shape[-1] if bias is not None else skip
+    head_groups = heads // (kv_heads * group)
+    return _kernel(bias is not None)(
         inputs=[
             queries,
             current_keys,
@@ -144,8 +288,9 @@ def paged_decode_attention(
             units,
             pages,
             lengths,
-            mx.array([pages.shape[1], partitions, layer], dtype=mx.int32),
-            mx.array([scale], dtype=mx.float32),
+            *([bias] if bias is not None else []),
+            constant((pages.shape[1], partitions, layer, limit), "int32"),
+            constant((float(scale),), "float32"),
         ],
         template=[
             ("D", head_dim),
@@ -153,7 +298,7 @@ def paged_decode_attention(
             ("KV_HEADS", kv_heads),
             ("GROUP", group),
             ("HEAD_GROUPS", head_groups),
-            ("PAGE", page),
+            ("PAGE", units.shape[2]),
             ("PART", part),
             ("SIMDGROUPS", SIMDGROUPS),
             ("PREFETCH", prefetch),
@@ -168,21 +313,23 @@ def paged_decode_attention(
         ],
         output_dtypes=[mx.float32, mx.float32, mx.float32],
     )
-    return _merge_output(outputs, maxima, sums, dtype=queries.dtype)
 
 
 @partial(mx.compile, shapeless=True)
-def _merge(outputs: mx.array, maxima: mx.array, sums: mx.array) -> mx.array:
+def _merge(outputs: mx.array, maxima: mx.array, sums: mx.array, *, return_lse=False):
     """Combine partitions by their log-sum-exp; empty partitions weigh zero."""
 
     peak = maxima.max(axis=-1, keepdims=True)
     weights = mx.where(maxima == -mx.inf, 0.0, mx.exp(maxima - peak))
     numerator = (outputs * weights[..., None]).sum(axis=2)
-    denominator = (sums * weights).sum(axis=-1)[..., None]
-    return numerator / denominator
+    denominator = (sums * weights).sum(axis=-1)
+    output = numerator / denominator[..., None]
+    if return_lse:
+        return output, peak[..., 0] + mx.log(denominator)
+    return output
 
 
-__all__ = ["PARTITION_TOKENS", "paged_decode_attention"]
+__all__ = ["PARTITION_TOKENS", "paged_block_attention", "paged_decode_attention"]
 
 
 # MLX v0.32.4's small-column reduction order, Apple Inc., MIT (see NOTICE).

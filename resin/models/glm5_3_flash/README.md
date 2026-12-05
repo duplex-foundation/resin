@@ -1,7 +1,7 @@
 # GLM-5.3-Flash NVFP4
 
 Resin runs the native hybrid KDA/sparse-MLA model on **four B200s with EP4 and
-attention DP4**. The shared registry key is `glm-5.3-flash`; the native recipe is
+attention DP4**. The shared registry key is `glm53-flash`; the native recipe is
 `glm5_3_flash`. The integration includes reasoning, tools, still images, full
 decode CUDA graphs, completion overlap, and optional native NextN/MTP decoding.
 Attention TP and context parallelism are unsupported. EP1 with expert TP4 and
@@ -41,13 +41,13 @@ groups, with prefix reuse and copy-on-write ownership handled by the Engine.
 Download the pinned Modal checkpoint without allocating GPUs:
 
 ```sh
-uv run scripts/bench.py --model glm-5.3-flash --backend modal --download-only
+uv run scripts/bench.py --model glm53-flash --backend modal --download-only
 ```
 
 Generate target-only 8K prefill/decode curves and separate untimed Perfetto traces:
 
 ```sh
-uv run scripts/bench.py --model glm-5.3-flash --backend modal \
+uv run scripts/bench.py --model glm53-flash --backend modal \
   --gpu B200 --world-size 4 --attn-dp 4 --attn-tp 1 --cp 1 --ep 4 \
   --draft-tokens 0 --prefill-context-lengths 8192 \
   --decode-context-lengths 8192 --prefill-batch-sizes 1 \
@@ -93,7 +93,7 @@ without an acceptance projection.
 The parameterized serving app uses the same registry:
 
 ```sh
-RESIN_MODEL=glm-5.3-flash uv run modal deploy deploy/modal_serve.py
+RESIN_MODEL=glm53-flash uv run modal deploy deploy/modal_serve.py
 uv run scripts/check_server.py "$ENDPOINT" --model nvidia/GLM-5.3-Flash-NVFP4 \
   --output artifacts/glm53/server-check.json --image --stress --dp-size 4 \
   --prefix-cache-repeats 2112 \
@@ -163,10 +163,10 @@ parsing directly from `tokenizer.json`. The template always opens `<think>` and
 has no `enable_thinking=False` mode. Stop IDs are `[154820, 154827, 154829]`.
 
 Still images use aspect-preserving bicubic resize, an aligned black-padded
-canvas, CLIP normalization, and merge-block-major temporal patch packing. The
-pinned defaults allow 16–8000 image tokens. `Glm53FlashMedia` carries pixels,
-grids, absolute slots, and pixel-dependent cache identity across ranks. The
-runner encodes each image once, inserts features into the applicable prefill
+canvas and CLIP normalization. The pinned defaults allow 16–8000 image tokens.
+Generic `Media` objects carry immutable RGB bitmaps, prompt spans and content
+identities across ranks. The runner packs merge-block-major temporal patches,
+encodes each image once, inserts features into the applicable prefill
 chunks, and releases them with the request. Vision uses axial RoPE; language
 positions remain one-dimensional. Video and audio are unsupported. Image encoding
 is not separately captured by the runner, and its compilation is outside the

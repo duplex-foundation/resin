@@ -14,14 +14,14 @@ use crate::resources::paged_kv::{
     PrefixStoragePolicy, RequestResourceRef,
 };
 use crate::{
-    Phase, PlanningConfig, PlanningError, RequestId, RequestProgress, Schedulable, Scheduler,
-    Selection, SequenceStep, TokenRange, schedule_ready_prefix,
+    BatchPlan, Phase, PlanningConfig, PlanningError, RequestId, RequestProgress, Schedulable,
+    Scheduler, Selection, SequenceStep, TokenRange, schedule_ready_prefix,
 };
 use std::cmp::Reverse;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -215,7 +215,7 @@ struct RequestLeaseState {
     done: bool,
     cancelled: bool,
     cached_tokens: u32,
-    result: Option<Vec<u32>>,
+    result: Option<Result<Vec<u32>>>,
     prompt_logprobs: Option<Vec<Option<TokenLogprobs>>>,
 }
 #[derive(Clone, Debug)]
@@ -256,6 +256,14 @@ impl RequestHandle {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .cached_tokens
     }
+    pub fn failure(&self) -> Option<Error> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .result
+            .as_ref()
+            .and_then(|result| result.as_ref().err().cloned())
+    }
     pub fn take_result(&self) -> Result<Vec<u32>> {
         let mut state = self
             .state
@@ -267,12 +275,12 @@ impl RequestHandle {
         state
             .result
             .take()
-            .ok_or_else(|| Error::internal("request result has already been consumed"))
+            .ok_or_else(|| Error::internal("request result has already been consumed"))?
     }
 }
 fn complete_request_lease(
     state: &Arc<Mutex<RequestLeaseState>>,
-    result: Vec<u32>,
+    result: Result<Vec<u32>>,
     cancelled: bool,
 ) {
     let mut state = state
@@ -318,29 +326,25 @@ impl<P> Submission<P> {
     }
 }
 
-/// Owned numeric plan; the runner may move its arrays into a language adapter.
+/// Owned execution plan plus opaque per-request frontend payloads.
 #[derive(Clone, Debug)]
 pub struct ExecutionPlan<P> {
-    /// Flattened predecessor rows and their next prompt tokens, partitioned by sequence.
-    pub prompt_score_indices: Vec<u32>,
-    pub prompt_score_token_ids: Vec<u32>,
-    pub prompt_score_indptr: Vec<u32>,
-    pub prompt_score_top_counts: Vec<u32>,
-    pub prompt_target_indptr: Vec<u32>,
-    pub prompt_target_token_ids: Vec<u32>,
-    pub batch_id: u64,
-    pub batch_key: Option<u64>,
-    pub phase: Phase,
-    pub sequence_ids: Vec<u64>,
-    pub context_lengths: Vec<u32>,
-    /// Final prefill-history endpoints, including generated inputs on retraction.
-    /// Only meaningful for prefill; constant across that history's chunks.
-    pub prefill_lengths: Vec<u32>,
-    pub token_ids: Vec<u32>,
-    pub token_indptr: Vec<u32>,
-    pub sampling_mask: Vec<bool>,
-    pub cache_groups: Vec<KvGroupPlan>,
+    pub batch: BatchPlan,
     pub payloads: Vec<P>,
+}
+
+impl<P> std::ops::Deref for ExecutionPlan<P> {
+    type Target = BatchPlan;
+
+    fn deref(&self) -> &BatchPlan {
+        &self.batch
+    }
+}
+
+impl<P> std::ops::DerefMut for ExecutionPlan<P> {
+    fn deref_mut(&mut self) -> &mut BatchPlan {
+        &mut self.batch
+    }
 }
 
 // Foreign/user callbacks can unwind as well as return errors. Once a callback
@@ -379,6 +383,7 @@ struct Request<P> {
     running: bool,
     prompt: Vec<u32>,
     cache_identity: Option<PrefixIdentity>,
+    shared_prefix: u32,
     atomic_prefill_spans: Vec<(u32, u32)>,
     resident_tokens: u32,
     generated: Vec<u32>,
@@ -523,14 +528,20 @@ struct PreparedProgress<'a> {
 
 struct Batch<P> {
     rows: Vec<BatchRow<P>>,
+    continuation: Option<Continuation>,
     resources: Option<WriterAccessLease>,
     prepared_at: Option<Instant>,
+}
+
+struct Continuation {
+    plan: BatchPlan,
+    issued: Option<u64>,
+    ready: OnceLock<bool>,
 }
 
 pub struct EngineCore<P> {
     metrics: Option<EngineMetricsState>,
     in_flight: Option<Batch<P>>,
-    continuation: Option<ExecutionPlan<P>>,
     quarantined: Option<Batch<P>>,
     runner_config: RunnerConfig,
     scheduler: Scheduler<Request<P>>,
@@ -579,7 +590,9 @@ impl<P: Clone> EngineCore<P> {
             .as_ref()
             .map(|layout| {
                 if prefix_cache {
-                    PagedKvResources::with_prefix_cache(layout.clone())
+                    let mut resources = PagedKvResources::with_prefix_cache(layout.clone())?;
+                    resources.set_prefix_cache_policy(256, 0)?;
+                    Ok(resources)
                 } else {
                     PagedKvResources::new(layout.clone())
                 }
@@ -601,7 +614,6 @@ impl<P: Clone> EngineCore<P> {
         Ok(Self {
             metrics: None,
             in_flight: None,
-            continuation: None,
             quarantined: None,
             runner_config,
             scheduler: Scheduler::new(max_running_requests),
@@ -797,6 +809,27 @@ impl<P: Clone> EngineCore<P> {
         }
         Ok(())
     }
+
+    /// Configure checkpoint opportunities and optional periodic retention.
+    /// Must be set before submitting requests; runner block geometry is unchanged.
+    pub fn set_prefix_cache_policy(
+        &mut self,
+        state_tracking_interval: u32,
+        checkpoint_interval: u32,
+    ) -> Result<()> {
+        if state_tracking_interval == 0 {
+            return Err(Error::invalid("state_tracking_interval must be positive"));
+        }
+        if self.next_request_id != 1 {
+            return Err(Error::invalid(
+                "prefix cache policy must be set before submitting requests",
+            ));
+        }
+        if let Some(resources) = &mut self.kv_resources {
+            resources.set_prefix_cache_policy(state_tracking_interval, checkpoint_interval)?;
+        }
+        Ok(())
+    }
     fn planning_config(&self) -> PlanningConfig {
         let min_limit = |a: Option<NonZeroU32>, b: Option<NonZeroU32>| match (a, b) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -818,6 +851,10 @@ impl<P: Clone> EngineCore<P> {
                     limit.min(self.scheduler_config.prefill_chunk_size)
                 }),
             checkpoint_alignment: self.prefix_alignment().and_then(NonZeroU32::new),
+            checkpoint_interval: self
+                .kv_resources
+                .as_ref()
+                .map_or(0, PagedKvResources::checkpoint_interval),
         }
     }
 
@@ -973,6 +1010,12 @@ impl<P: Clone> EngineCore<P> {
                     .as_mut()
                     .is_some_and(|r| r.start_storage(request_id, &identity.key()))
             });
+        let shared_prefix = match (&mut self.kv_resources, &cache_identity) {
+            (Some(resources), Some(identity)) => {
+                resources.observe_prompt(request_id, &identity.key())
+            }
+            _ => 0,
+        };
         lease_state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -998,6 +1041,7 @@ impl<P: Clone> EngineCore<P> {
             running: false,
             prompt: token_ids,
             cache_identity,
+            shared_prefix,
             atomic_prefill_spans,
             resident_tokens,
             generated: Vec::new(),
@@ -1086,7 +1130,15 @@ impl<P: Clone> EngineCore<P> {
     }
 
     pub fn has_continuation(&self) -> bool {
-        self.continuation.is_some() && self.admission_blocked()
+        self.admission_blocked()
+            && self.in_flight.as_ref().is_some_and(|batch| {
+                batch.continuation.as_ref().is_some_and(|continuation| {
+                    continuation.issued.is_none()
+                        && *continuation
+                            .ready
+                            .get_or_init(|| self.can_continue(batch, &continuation.plan))
+                })
+            })
     }
 
     /// Harvest an enqueued result using the same atomic commit as synchronous execution.
@@ -1096,8 +1148,27 @@ impl<P: Clone> EngineCore<P> {
         output: Result<TokenRows<'_>>,
         make_event: impl FnMut(TokenEvent) -> Result<E>,
     ) -> Result<Vec<E>> {
+        self.complete_dispatch(runner, output, make_event, false)
+    }
+
+    fn complete_dispatch<E>(
+        &mut self,
+        runner: &mut impl Runner<P>,
+        output: Result<TokenRows<'_>>,
+        make_event: impl FnMut(TokenEvent) -> Result<E>,
+        continuing: bool,
+    ) -> Result<Vec<E>> {
         self.raise_if_open()?;
-        self.continuation = None;
+        if continuing
+            && self
+                .in_flight
+                .as_ref()
+                .and_then(|batch| batch.continuation.as_ref())
+                .and_then(|continuation| continuation.issued)
+                .is_none()
+        {
+            return Err(Error::internal("Engine has no issued decode continuation"));
+        }
         let Some(mut batch) = self.in_flight.take() else {
             return Err(Error::internal("Engine has no in-flight step to complete"));
         };
@@ -1105,7 +1176,8 @@ impl<P: Clone> EngineCore<P> {
         // execution failure keeps the exact requests and writer lease quarantined.
         let output = match output {
             Err(error)
-                if error.kind == ErrorKind::Rejected
+                if !continuing
+                    && error.kind == ErrorKind::Rejected
                     && !batch.rows.iter().any(|row| row.terminal) =>
             {
                 self.release_kv_access(batch.resources.take());
@@ -1114,24 +1186,37 @@ impl<P: Clone> EngineCore<P> {
                 return Err(error);
             }
             Err(error) => {
-                return self.quarantine(batch, "runner forward failed after accepting work", error);
+                // A successor already uses the lease. The prior step cannot return it.
+                let stage = if continuing {
+                    "overlapped execution failed after enqueue"
+                } else {
+                    "runner forward failed after accepting work"
+                };
+                return self.quarantine(batch, stage, error);
             }
             Ok(output) => output,
         };
-        self.complete_batch(runner, batch, output, make_event, None)
+        self.complete_batch(runner, batch, output, make_event, continuing)
     }
 
-    /// Retain a decode view only when another maximum-sized step cannot
-    /// allocate, rotate, replace, or publish any of its leased pages. Stops
-    /// complete logically while physical retirement waits for the next step.
-    /// The caller separately checks that its device runtime supports feedback.
+    /// Check whether the active lease can continue the supplied batch. The
+    /// engine's own frozen table determines the lease, even if a caller edits
+    /// its copy of the plan.
     pub fn retain_continuation(&mut self, plan: &ExecutionPlan<P>) -> bool {
-        let allowed = self.can_continue(plan);
-        self.continuation = allowed.then(|| plan.clone());
-        allowed
+        self.in_flight
+            .as_ref()
+            .and_then(|batch| batch.continuation.as_ref())
+            .is_some_and(|active| {
+                active.plan.batch_id == plan.batch_id
+                    && active.plan.sequence_ids == plan.sequence_ids
+            })
+            && self.has_continuation()
     }
 
-    fn can_continue(&self, plan: &ExecutionPlan<P>) -> bool {
+    fn can_continue(&self, batch: &Batch<P>, plan: &BatchPlan) -> bool {
+        let Some(layout) = &self.runner_config.cache_layout else {
+            return false;
+        };
         let maximum = u64::from(self.runner_config.max_accepted_per_step);
         let two_step_writes = maximum
             + u64::from(
@@ -1139,56 +1224,23 @@ impl<P: Clone> EngineCore<P> {
                     .decode_write_tokens()
                     .expect("validated decode write footprint"),
             );
-        let Some(batch) = &self.in_flight else {
-            return false;
-        };
-        plan.phase == Phase::Decode
-            && batch.rows.len() == plan.sequence_ids.len()
-            && batch.rows.iter().all(|row| {
-                !row.terminal
-                    && u64::from(row.scheduled.token_start()) + two_step_writes
-                        <= u64::from(self.context_length.get())
-            })
-            && self
-                .runner_config
-                .cache_layout
-                .as_ref()
-                .is_some_and(|layout| {
-                    layout.groups().iter().enumerate().all(|(index, group)| {
-                        plan.context_lengths
-                            .iter()
-                            .enumerate()
-                            .all(|(row, &start)| {
-                                let block = u64::from(group.block_tokens().get());
-                                if group.is_recurrent() {
-                                    // Live recurrent state has no token-page
-                                    // boundary. Its one private slot is pinned
-                                    // for the entire continuation chain.
-                                    plan.cache_groups[index].state.is_some()
-                                } else {
-                                    // The page table is the frozen lease envelope,
-                                    // not a promise that new pages may be allocated.
-                                    // Full-page leases permit further continuations
-                                    // only until the last already-pinned page ends.
-                                    let table = &plan.cache_groups[index];
-                                    let first = u64::from(table.block_table_start_indices[row]);
-                                    let count = u64::from(
-                                        table.block_indptr[row + 1] - table.block_indptr[row],
-                                    );
-                                    let earliest_read = group
-                                        .read_window_tokens()
-                                        .map_or(0, |window| start.saturating_sub(window.get() - 1));
-                                    let lease_end = (first + count) * block;
-                                    u64::from(earliest_read) / block >= first
-                                        && u64::from(start) + two_step_writes <= lease_end
-                                        && group.max_write_tokens().is_none_or(|limit| {
-                                            lease_end - u64::from(start) <= u64::from(limit.get())
-                                        })
-                                }
-                            })
-                    })
-                })
-            && self.admission_blocked()
+        let context_limit = u64::from(self.context_length.get());
+        for row in &batch.rows {
+            let write_end = u64::from(row.scheduled.token_start()) + two_step_writes;
+            if row.terminal || write_end > context_limit {
+                return false;
+            }
+        }
+
+        let checkpoint_alignment = self.prefix_alignment();
+        layout.groups().iter().enumerate().all(|(index, layout)| {
+            plan.cache_groups[index].covers_continuation(
+                layout,
+                &plan.context_lengths,
+                two_step_writes,
+                checkpoint_alignment,
+            )
+        })
     }
 
     /// True when no waiting request can join the next step, so a decode batch
@@ -1203,6 +1255,9 @@ impl<P: Clone> EngineCore<P> {
     /// storage hit or the decaying `new_token_ratio` makes this return false,
     /// which drains the chain before the next admission.
     fn admission_blocked(&self) -> bool {
+        if !self.storage_waiting.is_empty() {
+            return false;
+        }
         if self.scheduler.is_empty() {
             return true;
         }
@@ -1249,19 +1304,23 @@ impl<P: Clone> EngineCore<P> {
             .is_ok_and(|parents| parents > u64::from(resources.parent_capacity()))
     }
 
-    /// A conservative host plan reserves the longest possible previous output;
-    /// the runtime substitutes exact GPU token/position feedback before launch.
-    pub fn continuation_plan(&mut self) -> Result<Option<ExecutionPlan<P>>> {
+    /// Issue one successor from the current writer lease. The host uses the
+    /// maximum accepted length; the device substitutes its exact feedback.
+    pub fn continuation_batch(&mut self) -> Result<Option<BatchPlan>> {
         self.raise_if_open()?;
-        if !self.admission_blocked() {
+        if !self.has_continuation() {
             return Ok(None);
         }
-        let Some(template) = &self.continuation else {
-            return Ok(None);
-        };
-        let mut plan = template.clone();
+        let continuation = self
+            .in_flight
+            .as_mut()
+            .unwrap()
+            .continuation
+            .as_mut()
+            .unwrap();
+        let mut plan = continuation.plan.clone();
         plan.batch_id = self.next_batch_id;
-        self.next_batch_id = self
+        let next_batch_id = self
             .next_batch_id
             .checked_add(1)
             .ok_or_else(|| Error::internal("batch id space is exhausted"))?;
@@ -1269,14 +1328,15 @@ impl<P: Clone> EngineCore<P> {
         for context in &mut plan.context_lengths {
             *context += maximum;
         }
-        for (group, layout) in plan.cache_groups.iter_mut().zip(
+        let contexts = &plan.context_lengths;
+        for (group, layout) in Arc::make_mut(&mut plan.cache_groups).iter_mut().zip(
             self.runner_config
                 .cache_layout
                 .as_ref()
                 .expect("continuation keeps resources")
                 .groups(),
         ) {
-            for (row, &position) in plan.context_lengths.iter().enumerate() {
+            for (row, &position) in contexts.iter().enumerate() {
                 if layout.is_recurrent() {
                     group.append_block_offsets[row] = 0;
                     continue;
@@ -1299,7 +1359,27 @@ impl<P: Clone> EngineCore<P> {
                 state.restore_copies.clear();
             }
         }
+        continuation.issued = Some(plan.batch_id);
+        self.next_batch_id = next_batch_id;
         Ok(Some(plan))
+    }
+
+    /// Native-runner adapter that includes the original request payloads.
+    pub fn continuation_plan(&mut self) -> Result<Option<ExecutionPlan<P>>> {
+        let Some(batch) = self.continuation_batch()? else {
+            return Ok(None);
+        };
+        let payloads = execution_call("continuation payload cloning", || {
+            Ok(self
+                .in_flight
+                .as_ref()
+                .unwrap()
+                .rows
+                .iter()
+                .map(|row| row.request.payload.clone())
+                .collect())
+        })?;
+        Ok(Some(ExecutionPlan { batch, payloads }))
     }
 
     /// Commit the previous output while the next device step uses the same
@@ -1311,23 +1391,7 @@ impl<P: Clone> EngineCore<P> {
         output: Result<TokenRows<'_>>,
         make_event: impl FnMut(TokenEvent) -> Result<E>,
     ) -> Result<Vec<E>> {
-        self.raise_if_open()?;
-        let Some(template) = self.continuation.take() else {
-            return Err(Error::internal("Engine has no safe decode continuation"));
-        };
-        let batch = self
-            .in_flight
-            .take()
-            .ok_or_else(|| Error::internal("Engine has no in-flight step to continue"))?;
-        let output = match output {
-            // A next forward was already accepted: even a previous-step
-            // rejection cannot justify returning its shared writer lease.
-            Err(error) => {
-                return self.quarantine(batch, "overlapped execution failed after enqueue", error);
-            }
-            Ok(output) => output,
-        };
-        self.complete_batch(runner, batch, output, make_event, Some(template))
+        self.complete_dispatch(runner, output, make_event, true)
     }
 
     fn selected_cohort(&self) -> Result<(Vec<&Request<P>>, Selection)> {
@@ -1428,7 +1492,7 @@ impl<P: Clone> EngineCore<P> {
                 // no room, so the waiting requests are blocked. Otherwise a
                 // wide lease would only strand one idle page per row. After a
                 // capacity miss the retry cohort holds only running rows, so
-                // admissible waiting requests may remain; `can_continue`
+                // admissible waiting requests may remain; `admission_blocked`
                 // rechecks, and the extra lease then idles for one step.
                 let leaves_only_blocked_waiting = if scheduled_has_waiting {
                     scheduled_rows.len() == self.scheduler.len()
@@ -1529,65 +1593,66 @@ impl<P: Clone> EngineCore<P> {
             // failure releases access and discards uncommitted cold allocations;
             // resident/replay state stays owned by its request for the next attempt.
             let mut acquired_kv = None;
-            let mut capacity_miss = false;
+            let mut capacity_miss = None;
             let plan = (|| {
                 if let Some(resources) = self.kv_resources.as_mut() {
                     let narrow = self.runner_config.decode_write_lookahead();
-                    if decode_reservation_lookahead > narrow {
-                        let covers = |resources: &mut PagedKvResources, lookahead: u32| {
-                            let requests = scheduled
-                                .iter()
-                                .zip(&scheduled_rows)
-                                .map(|(request, row)| {
-                                    (
-                                        request
-                                            .cache
-                                            .as_ref()
-                                            .expect("managed request has cache state"),
-                                        row.token_start(),
-                                        row.token_end().expect("validated scheduled range")
-                                            + lookahead,
-                                    )
-                                })
-                                .collect::<Vec<_>>();
-                            resources.can_ensure_contexts(&requests)
-                        };
-                        // Full page, then the bounded span, then the narrow lease.
-                        if !covers(resources, decode_reservation_lookahead)? {
-                            decode_reservation_lookahead = match bounded_lookahead {
-                                Some(bounded) if covers(resources, bounded)? => bounded,
-                                _ => narrow,
-                            };
-                        }
-                    }
+                    let contexts_for = |decode_lookahead: u32| {
+                        scheduled
+                            .iter()
+                            .zip(&scheduled_rows)
+                            .map(|(request, row)| {
+                                let end = row.token_end().expect("validated scheduled range");
+                                let lookahead = if row.phase == Phase::Decode {
+                                    decode_lookahead
+                                } else {
+                                    0
+                                };
+                                (
+                                    request
+                                        .cache
+                                        .as_ref()
+                                        .expect("managed request has cache state"),
+                                    row.token_start(),
+                                    end + lookahead,
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                    };
+                    // Full page, then the bounded span, then the narrow lease.
                     // Check the whole cohort before growing any row, so a late
                     // miss cannot leave pages attached to an earlier row.
-                    let required = scheduled
-                        .iter()
-                        .zip(&scheduled_rows)
-                        .map(|(request, row)| {
-                            let end = row.token_end().expect("validated scheduled range");
-                            let lookahead = if row.phase == Phase::Decode {
-                                decode_reservation_lookahead
-                            } else {
-                                0
-                            };
-                            (
-                                request
-                                    .cache
-                                    .as_ref()
-                                    .expect("managed request has cache state"),
-                                row.token_start(),
-                                end + lookahead,
-                            )
-                        })
-                        .collect::<Vec<_>>();
-                    while !resources.can_ensure_contexts(&required)? {
-                        if !resources.evict_one_prefix()? {
-                            capacity_miss = true;
-                            return Err(Error::memory(
-                                "cache pool lacks capacity for the scheduled batch",
-                            ));
+                    let mut verified = false;
+                    if decode_reservation_lookahead > narrow {
+                        if resources
+                            .can_ensure_contexts(&contexts_for(decode_reservation_lookahead))?
+                        {
+                            verified = true;
+                        } else if let Some(bounded) = bounded_lookahead
+                            && resources.can_ensure_contexts(&contexts_for(bounded))?
+                        {
+                            decode_reservation_lookahead = bounded;
+                            verified = true;
+                        } else {
+                            decode_reservation_lookahead = narrow;
+                        }
+                    }
+                    if !verified {
+                        let required = contexts_for(decode_reservation_lookahead);
+                        while !resources.can_ensure_contexts(&required)? {
+                            if !resources.evict_one_prefix()? {
+                                let culprit = (0..required.len())
+                                    .find(|&index| {
+                                        resources
+                                            .can_ensure_contexts(&required[..=index])
+                                            .is_ok_and(|fits| !fits)
+                                    })
+                                    .unwrap_or(required.len() - 1);
+                                capacity_miss = Some(scheduled[culprit].id);
+                                return Err(Error::memory(
+                                    "cache pool lacks capacity for the scheduled batch",
+                                ));
+                            }
                         }
                     }
                     for (request, row) in scheduled.iter_mut().zip(&scheduled_rows) {
@@ -1608,8 +1673,9 @@ impl<P: Clone> EngineCore<P> {
                                 context,
                             )
                             .map_err(|error| {
-                                capacity_miss =
-                                    matches!(error, CachePoolError::InsufficientCapacity { .. });
+                                if matches!(error, CachePoolError::InsufficientCapacity { .. }) {
+                                    capacity_miss = Some(request.id);
+                                }
                                 Error::from(error)
                             })?;
                     }
@@ -1667,10 +1733,10 @@ impl<P: Clone> EngineCore<P> {
                     });
                     self.scheduler.restore_rejected(scheduled);
                     rollback?;
-                    if capacity_miss && self.storage_pending() {
-                        return Ok(None);
-                    }
-                    if capacity_miss {
+                    if let Some(request_id) = capacity_miss {
+                        if self.storage_pending() {
+                            return Ok(None);
+                        }
                         if scheduled_has_waiting && has_running {
                             if self.retract_one_matching(runner, false)? {
                                 continue;
@@ -1687,11 +1753,24 @@ impl<P: Clone> EngineCore<P> {
                                 self.scheduler.iter().any(|request| request.is_running());
                             continue;
                         }
+                        // No other owner can make room. Retire only the request
+                        // whose growth failed, not the inference loop.
+                        let failure = Error::memory(format!("not enough KV cache: {error}"));
+                        let retired = self.abort_scheduled(runner, request_id, Some(failure))?;
+                        debug_assert!(retired, "failed allocation belongs to a ready request");
+                        return Ok(None);
                     }
                     return Err(error);
                 }
             };
             let batch = Batch {
+                continuation: (plan.phase == Phase::Decode && !plan.cache_groups.is_empty()).then(
+                    || Continuation {
+                        plan: plan.batch.clone(),
+                        issued: None,
+                        ready: OnceLock::new(),
+                    },
+                ),
                 prepared_at: self.metrics.as_ref().map(|_| Instant::now()),
                 rows: scheduled
                     .into_iter()
@@ -1715,7 +1794,7 @@ impl<P: Clone> EngineCore<P> {
         mut batch: Batch<P>,
         output_token_ids: TokenRows<'_>,
         mut make_event: impl FnMut(TokenEvent) -> Result<E>,
-        continuation: Option<ExecutionPlan<P>>,
+        continuing: bool,
     ) -> Result<Vec<E>> {
         // Validate the complete execution result before terminal output limits
         // can hide writes beyond the leased capacity or extra prefill tokens.
@@ -1901,7 +1980,7 @@ impl<P: Clone> EngineCore<P> {
         }
 
         let mut survivors = Vec::new();
-        if continuation.is_none() {
+        if !continuing {
             // Validate every physical retirement and reserve all destination
             // storage before asking the runner or any allocator to release state.
             for (row, retire) in batch.rows.iter().zip(&retired) {
@@ -1988,12 +2067,22 @@ impl<P: Clone> EngineCore<P> {
                 *score = update;
             }
         }
-        if let Some(mut template) = continuation {
+        if continuing {
+            let continuation = batch
+                .continuation
+                .as_mut()
+                .expect("issued continuation owns a plan");
+            continuation.ready.take();
+            let template = &mut continuation.plan;
+            template.batch_id = continuation
+                .issued
+                .take()
+                .expect("successor consumes one lease issue");
             for (slot, (row, retire)) in batch.rows.iter_mut().zip(retired).enumerate() {
                 if retire {
                     complete_request_lease(
                         &row.request.lease,
-                        std::mem::take(&mut row.request.generated),
+                        Ok(std::mem::take(&mut row.request.generated)),
                         false,
                     );
                     row.terminal = true;
@@ -2012,13 +2101,12 @@ impl<P: Clone> EngineCore<P> {
                 }
             }
             self.in_flight = Some(batch);
-            self.continuation = self.can_continue(&template).then_some(template);
         } else {
             for (row, retire) in batch.rows.drain(..).zip(retired) {
                 let request = row.request;
                 if retire {
                     if !row.terminal {
-                        complete_request_lease(&request.lease, request.generated, false);
+                        complete_request_lease(&request.lease, Ok(request.generated), false);
                     }
                 } else {
                     survivors.push(request);
@@ -2050,6 +2138,15 @@ impl<P: Clone> EngineCore<P> {
             self.scheduler
                 .restore_rejected(vec![self.storage_waiting.swap_remove(index)]);
         }
+        self.abort_scheduled(runner, request_id, None)
+    }
+
+    fn abort_scheduled(
+        &mut self,
+        runner: &mut impl Runner<P>,
+        request_id: u64,
+        failure: Option<Error>,
+    ) -> Result<bool> {
         if let Some(index) = self.scheduler.position(|request| request.id == request_id) {
             let mut request = self.scheduler.remove(index);
             if let Err(error) = self.validate_request_cache(&request) {
@@ -2070,8 +2167,9 @@ impl<P: Clone> EngineCore<P> {
                 );
                 return Err(error);
             }
-            let generated = std::mem::take(&mut request.generated);
-            complete_request_lease(&request.lease, generated, true);
+            let cancelled = failure.is_none();
+            let result = failure.map_or_else(|| Ok(request.generated), Err);
+            complete_request_lease(&request.lease, result, cancelled);
             let idle = !self.has_work();
             if let Some(metrics) = &mut self.metrics {
                 metrics.abort();
@@ -2096,6 +2194,11 @@ impl<P: Clone> EngineCore<P> {
         self.scheduler
             .restore_rejected(std::mem::take(&mut self.storage_waiting));
         self.retire_ready(runner)?;
+        // Retirement may publish the request's final rolling checkpoint.
+        if let Err(error) = self.poll_storage(true) {
+            self.poison_message("final checkpoint storage could not retire");
+            return Err(error);
+        }
         if let Some(resources) = self.kv_resources.as_mut() {
             resources.clear_prefix_cache().map_err(Error::from)?;
         }
@@ -2126,7 +2229,7 @@ impl<P: Clone> EngineCore<P> {
             return Ok(());
         }
         for (row, progress) in batch.rows.iter_mut().zip(progress) {
-            if row.terminal || progress.resident_tokens == 0 {
+            if progress.resident_tokens == 0 {
                 continue;
             }
             let request = &mut row.request;
@@ -2409,8 +2512,7 @@ impl<P: Clone> EngineCore<P> {
                 );
                 return Err(error);
             }
-            let generated = std::mem::take(&mut request.generated);
-            complete_request_lease(&request.lease, generated, true);
+            complete_request_lease(&request.lease, Ok(request.generated), true);
             if let Some(metrics) = &mut self.metrics {
                 metrics.abort();
             }
@@ -2432,6 +2534,10 @@ impl<P: Clone> EngineCore<P> {
     }
 
     fn retire_request_cache(&mut self, request: &mut Request<P>) -> Result<()> {
+        if let (Some(resources), Some(identity)) = (&mut self.kv_resources, &request.cache_identity)
+        {
+            resources.retain_request_prefix(request.id, &identity.key())?;
+        }
         if let Some(pages) = request.cache.take()
             && let Err(failure) = self
                 .kv_resources
@@ -2645,24 +2751,26 @@ fn build_plan<P: Clone>(
 
     // Transfer the already-frozen vectors after every fallible validation and
     // payload clone. The batch keeps the independent lease through execution.
-    let cache_groups = kv_groups.map_or_else(Vec::new, std::mem::take);
+    let cache_groups = kv_groups.map_or_else(Arc::default, |groups| std::mem::take(groups).into());
     Ok(ExecutionPlan {
-        prompt_score_indices,
-        prompt_score_token_ids,
-        prompt_score_indptr,
-        prompt_score_top_counts,
-        prompt_target_indptr,
-        prompt_target_token_ids,
-        sequence_ids,
-        context_lengths,
-        prefill_lengths,
-        token_ids,
-        token_indptr,
-        phase,
-        batch_id,
-        batch_key,
-        cache_groups,
-        sampling_mask,
+        batch: BatchPlan {
+            batch_id,
+            batch_key,
+            phase,
+            sequence_ids,
+            context_lengths,
+            prefill_lengths,
+            token_ids,
+            token_indptr,
+            sampling_mask,
+            cache_groups,
+            prompt_score_indices,
+            prompt_score_token_ids,
+            prompt_score_indptr,
+            prompt_score_top_counts,
+            prompt_target_indptr,
+            prompt_target_token_ids,
+        },
         payloads,
     })
 }
@@ -2680,6 +2788,7 @@ fn schedule_requests<P>(
                 logical_context: request.logical_context()?,
                 sample_at_prefill_end: request.sample_at_prefill_end(),
                 atomic_prefill_spans: request.atomic_prefill_spans.clone(),
+                shared_prefix: request.shared_prefix,
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -2710,6 +2819,7 @@ mod tests {
             running: false,
             prompt: prompt.to_vec(),
             cache_identity: None,
+            shared_prefix: 0,
             atomic_prefill_spans: Vec::new(),
             resident_tokens: if generated.is_empty() {
                 0
@@ -2757,6 +2867,7 @@ mod tests {
             max_batch_tokens: config.max_batch_tokens,
             prefill_chunk_size: config.prefill_chunk_size,
             checkpoint_alignment: None,
+            checkpoint_interval: 0,
         }
     }
     #[test]
@@ -2835,7 +2946,7 @@ mod tests {
             state: managed.cache.as_ref().unwrap(),
         }];
         let mut acquired = resources.acquire(&resource_refs, &rows, 0).unwrap();
-        let groups_ptr = acquired.groups.as_ptr();
+        let append_ids_ptr = acquired.groups[0].append_slab_ids.as_ptr();
         let block_ids_ptr = acquired.groups[0].block_slab_ids.as_ptr();
         let plan = build_plan(
             9,
@@ -2846,7 +2957,10 @@ mod tests {
         .unwrap();
 
         assert!(acquired.groups.is_empty());
-        assert_eq!(plan.cache_groups.as_ptr(), groups_ptr);
+        assert_eq!(
+            plan.cache_groups[0].append_slab_ids.as_ptr(),
+            append_ids_ptr
+        );
         assert_eq!(plan.cache_groups[0].block_slab_ids.as_ptr(), block_ids_ptr);
 
         assert_eq!(plan.token_ids, vec![5, 6]);

@@ -6,6 +6,7 @@ live here; launchers share checkpoint handling and runtime lifecycle code.
 
 from __future__ import annotations
 
+import json
 import os
 import socket
 import time
@@ -43,14 +44,12 @@ class ModelSpec:
     family: str
     checkpoint: Checkpoint
     gpu: str
-    label: str
     # "cuda" presets run on Modal or local NVIDIA GPUs. "mlx" presets run
     # locally on Apple Silicon. "tpu" presets run on chip 0 of
     # dev-tpu-tpu7x8b-0, from an explicit checkpoint directory.
     backend: str = "cuda"
     model_mount: str | None = None
     model_volume: str | None = None
-    app_name: str | None = None
     model_volume_version: int = 1
     kernel_mount: str | None = None
     kernel_volume: str | None = None
@@ -62,7 +61,7 @@ class ModelSpec:
     ep: int = 1
     context_length: int = 131_072
     max_batch_size: int = 128
-    prefill_chunk_size: int = 4096
+    prefill_chunk_size: int = 8192
     draft_tokens: int = 0
     gpu_memory_utilization: float = 0.9
     expert_backend: str = "flashinfer"
@@ -79,6 +78,17 @@ class ModelSpec:
     @property
     def revision(self) -> str:
         return self.checkpoint.revision
+
+    @property
+    def prompt_tokenizer_revisions(self) -> tuple[str, ...]:
+        if self.family == "inkling2":
+            # Inkling 2 Small and Mini share the h200k token IDs.
+            return (self.revision,) + tuple(
+                spec.revision
+                for spec in MODEL_SPECS.values()
+                if spec.family == self.family and spec.revision != self.revision
+            )
+        return (self.revision,)
 
     @property
     def mount(self) -> Path:
@@ -113,8 +123,6 @@ MODEL_SPECS = {
         gpu="H200",
         world_size=world_size,
         attn_tp=world_size,
-        label=f"gpt-oss-{size}",
-        prefill_chunk_size=8192,
         gpu_memory_utilization=0.95,
     )
     for size, revision, world_size in (
@@ -149,16 +157,14 @@ MODEL_SPECS.update(
             kernel_mount="/cache/resin-gemma4-e2b",
             kernel_volume="resin-gemma4-e2b-kernels-v1",
             gpu="A100-80GB",
-            label="gemma4-e2b-bf16",
             context_length=131072,
             max_batch_size=256,
-            prefill_chunk_size=8192,
             draft_tokens=3,
             gpu_memory_utilization=0.90,
             memory=128 * 1024,
         ),
-        "glm-5.3-flash": ModelSpec(
-            name="glm-5.3-flash",
+        "glm53-flash": ModelSpec(
+            name="glm53-flash",
             family="glm5_3_flash",
             checkpoint=Checkpoint(
                 repo_id="nvidia/GLM-5.3-Flash-NVFP4",
@@ -177,7 +183,6 @@ MODEL_SPECS.update(
             kernel_mount="/kernel-cache/resin-glm5-3-flash",
             kernel_volume="resin-glm5-3-flash-kernels-v1",
             gpu="B200",
-            label="glm-5.3-flash-nvfp4",
             world_size=4,
             attn_dp=4,
             ep=4,
@@ -187,7 +192,6 @@ MODEL_SPECS.update(
             # the checkpoint's 1M architectural limit at startup.
             context_length=16384,
             max_batch_size=8,
-            prefill_chunk_size=8192,
             gpu_memory_utilization=0.65,
             image_warmup=True,
         ),
@@ -214,17 +218,15 @@ MODEL_SPECS.update(
             world_size=4,
             attn_dp=4,
             ep=4,
-            label="deepseek-v41",
             context_length=1_048_576,
             max_batch_size=32,
-            prefill_chunk_size=8192,
             draft_tokens=3,
             gpu_memory_utilization=0.85,
             image_warmup=True,
             expert_backend="deepgemm",
         ),
-        "gemma4": ModelSpec(
-            name="gemma4",
+        "gemma4-31b": ModelSpec(
+            name="gemma4-31b",
             family="gemma4",
             checkpoint=Checkpoint(
                 repo_id="nvidia/Gemma-4-31B-IT-NVFP4",
@@ -252,17 +254,14 @@ MODEL_SPECS.update(
             kernel_mount="/cache/resin-gemma4",
             kernel_volume="resin-gemma4-kernels-v1",
             gpu="RTX-PRO-6000",
-            label="gemma4-31b",
-            app_name="resin-gemma4-nvfp4",
             context_length=262_144,
-            prefill_chunk_size=8192,
             draft_tokens=3,
             gpu_memory_utilization=0.95,
             memory=128 * 1024,
             image_warmup=True,
         ),
-        "qwen3_5": ModelSpec(
-            name="qwen3_5",
+        "qwen38-27b": ModelSpec(
+            name="qwen38-27b",
             family="qwen3_5",
             checkpoint=Checkpoint(
                 repo_id="RadixArk/Qwen3.8-27B-NVFP4",
@@ -283,7 +282,6 @@ MODEL_SPECS.update(
             kernel_mount="/kernel-cache/resin-qwen3-5",
             kernel_volume="resin-qwen3-5-kernels-v2",
             gpu="B200",
-            label="qwen3-8-27b",
             context_length=32_768,
             max_batch_size=32,
             draft_tokens=2,
@@ -291,8 +289,8 @@ MODEL_SPECS.update(
             memory=128 * 1024,
             image_warmup=True,
         ),
-        "qwen3.5-0.8b-mlx": ModelSpec(
-            name="qwen3.5-0.8b-mlx",
+        "qwen35-08b-mlx": ModelSpec(
+            name="qwen35-08b-mlx",
             family="qwen3_5",
             checkpoint=Checkpoint(
                 repo_id="mlx-community/Qwen3.5-0.8B-8bit",
@@ -310,15 +308,64 @@ MODEL_SPECS.update(
             ),
             backend="mlx",
             gpu="Apple-Silicon",
-            label="qwen3.5-0.8b-mlx",
             expert_backend="none",
-            context_length=8192,
+            context_length=262_144,
             max_batch_size=4,
             gpu_memory_utilization=0.60,
             recipe="qwen3_5",
         ),
-        "ornith-1.0-35b": ModelSpec(
-            name="ornith-1.0-35b",
+        "qwen35-08b-mtp-mlx": ModelSpec(
+            name="qwen35-08b-mtp-mlx",
+            family="qwen3_5",
+            checkpoint=Checkpoint(
+                repo_id="Qwen/Qwen3.5-0.8B",
+                revision="2fc06364715b967f1860aea9cf38778875588b17",
+                directory="",
+                required_files=(
+                    "config.json",
+                    "chat_template.jinja",
+                    "tokenizer.json",
+                    "tokenizer_config.json",
+                    "preprocessor_config.json",
+                    "video_preprocessor_config.json",
+                ),
+            ),
+            backend="mlx",
+            gpu="Apple-Silicon",
+            expert_backend="none",
+            context_length=262_144,
+            max_batch_size=4,
+            draft_tokens=1,
+            gpu_memory_utilization=0.60,
+            recipe="qwen3_5",
+        ),
+        "qwen38-27b-mlx": ModelSpec(
+            name="qwen38-27b-mlx",
+            family="qwen3_5",
+            checkpoint=Checkpoint(
+                repo_id="Qwen/Qwen3.8-27B",
+                revision="1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0",
+                directory="",
+                required_files=(
+                    "config.json",
+                    "chat_template.jinja",
+                    "tokenizer.json",
+                    "tokenizer_config.json",
+                    "preprocessor_config.json",
+                    "video_preprocessor_config.json",
+                ),
+            ),
+            backend="mlx",
+            gpu="M4-Max",
+            expert_backend="none",
+            context_length=262_144,
+            max_batch_size=16,
+            draft_tokens=2,
+            gpu_memory_utilization=0.95,
+            recipe="qwen3_5",
+        ),
+        "ornith10-35b-mlx": ModelSpec(
+            name="ornith10-35b-mlx",
             family="qwen3_5_moe",
             checkpoint=Checkpoint(
                 repo_id="ornith-ai/Ornith-1.0-35B",
@@ -335,17 +382,38 @@ MODEL_SPECS.update(
             # Apple Silicon (MLX) runner: BF16 weights quantized to 8-bit at load.
             backend="mlx",
             gpu="M4-Max",
-            label="ornith-1.0-35b-mlx",
             expert_backend="mlx-gather-qmm",
-            context_length=32_768,
+            context_length=262_144,
             max_batch_size=32,
-            # Unified memory is shared with the OS and other applications.
-            gpu_memory_utilization=0.70,
+            gpu_memory_utilization=0.95,
             recipe="ornith",
             text_only=True,
         ),
-        "inkling2": ModelSpec(
-            name="inkling2",
+        "inkling2-mini-mlx": ModelSpec(
+            name="inkling2-mini-mlx",
+            family="inkling2",
+            checkpoint=Checkpoint(
+                repo_id="thinkingmachines/Inkling-2-Mini",
+                revision="ed40e7da625f594fc9c4990f5f66be24873c22d7",
+                directory="",
+                required_files=(
+                    "config.json",
+                    "model.safetensors.index.json",
+                    "hf_quant_config.json",
+                    "tokenizer.json",
+                    "processor_config.json",
+                ),
+            ),
+            # Target model and vision tower on Apple Silicon; experts stay NVFP4/MXFP8.
+            backend="mlx",
+            gpu="Apple-Silicon",
+            expert_backend="mlx-gather-qmm",
+            context_length=1_048_576,
+            max_batch_size=8,
+            gpu_memory_utilization=0.95,
+        ),
+        "inkling2-small": ModelSpec(
+            name="inkling2-small",
             family="inkling2",
             checkpoint=Checkpoint(
                 repo_id="thinkingmachines/Inkling-2-Small",
@@ -376,7 +444,34 @@ MODEL_SPECS.update(
             world_size=2,
             attn_tp=2,
             ep=2,
-            label="inkling2-small",
+            expert_backend="cute-dsl",
+            context_length=1_048_576,
+            max_batch_size=256,
+            draft_tokens=7,
+            image_warmup=True,
+        ),
+        "inkling2-mini": ModelSpec(
+            name="inkling2-mini",
+            family="inkling2",
+            checkpoint=Checkpoint(
+                repo_id="thinkingmachines/Inkling-2-Mini",
+                revision="ed40e7da625f594fc9c4990f5f66be24873c22d7",
+                directory="mini",
+                required_files=(
+                    "config.json",
+                    "model.safetensors.index.json",
+                    "hf_quant_config.json",
+                    "tokenizer.json",
+                    "processor_config.json",
+                    "mtp.safetensors",
+                ),
+                patterns=(*Checkpoint.patterns, "mtp.safetensors"),
+            ),
+            model_mount="/models/resin-inkling2",
+            model_volume="resin-inkling2-models-v1",
+            kernel_mount="/kernel-cache/resin-inkling2",
+            kernel_volume="resin-inkling2-kernels-v1",
+            gpu="B300",
             expert_backend="cute-dsl",
             context_length=1_048_576,
             max_batch_size=256,
@@ -400,7 +495,6 @@ MODEL_SPECS.update(
             ),
             backend="tpu",
             gpu="tpu7x",
-            label="qwen3-32b-fp8",
             context_length=9216,
             max_batch_size=320,
             prefill_chunk_size=4096,
@@ -631,7 +725,9 @@ def image_environment(model: str | ModelSpec) -> dict[str, str]:
             "MAX_JOBS": "12",
             "CMAKE_BUILD_PARALLEL_LEVEL": "12",
         }
-    root = spec.kernel_mount
+    from deploy.jit_cache import CUDA_KERNEL_ABI
+
+    root = f"{spec.kernel_mount}/{CUDA_KERNEL_ABI}" if spec.kernel_mount else None
     cache_env = (
         {
             "CUTE_DSL_CACHE_DIR": f"{root}/cute-dsl",
@@ -647,8 +743,8 @@ def image_environment(model: str | ModelSpec) -> dict[str, str]:
                 **cache_env,
                 "TORCH_CUDA_ARCH_LIST": "8.0",
                 "FLASHINFER_CUDA_ARCH_LIST": "8.0",
-                "TRITON_CACHE_DIR": f"{spec.kernel_mount}/triton",
-                "FLASHINFER_WORKSPACE_BASE": f"{spec.kernel_mount}/flashinfer",
+                "TRITON_CACHE_DIR": f"{root}/triton",
+                "FLASHINFER_WORKSPACE_BASE": f"{root}/flashinfer",
             }
         return {
             **cache_env,
@@ -692,6 +788,10 @@ def image_environment(model: str | ModelSpec) -> dict[str, str]:
 
 def prepare_runtime(model: str | ModelSpec) -> None:
     spec = get_model(model)
+    if spec.kernel_mount:
+        from deploy.jit_cache import scope_host_object_caches
+
+        scope_host_object_caches(spec.kernel_mount)
     if spec.family == "gpt_oss":
         from deploy.jit_cache import (
             ensure_kernel_cache_dirs,
@@ -811,7 +911,6 @@ def create_runner(
     decode_batch_sizes=None,
     expert_backend: str | None = None,
     profile_graph_phases: bool = False,
-    fast_allreduce: bool = False,
     assistant_checkpoint: str | Path | None = None,
     workload: str | None = None,
 ):
@@ -843,31 +942,36 @@ def create_runner(
         else gpu_memory_utilization
     )
     if spec.backend == "mlx":
-        if draft_tokens:
-            raise ValueError(
-                "this MLX Qwen3.5 runner does not support draft decoding; "
-                "use draft_tokens=0"
-            )
-        from resin_models_mlx.qwen3_5 import Qwen35MlxRunner
-        from resin_models_mlx.qwen3_5.cache import PREFILL_CHUNK_SIZE
-
+        if assistant_checkpoint is not None:
+            raise ValueError("MLX takes no separate assistant checkpoint")
         if groups is not None:
             raise ValueError("the MLX runner executes on one Apple Silicon device")
-        if prefill_chunk_size != PREFILL_CHUNK_SIZE:
-            raise ValueError(
-                f"the MLX Qwen3.5 runner uses {PREFILL_CHUNK_SIZE}-token chunks"
-            )
         if expert_backend not in (None, spec.expert_backend):
             raise ValueError(f"{spec.name} uses expert_backend={spec.expert_backend!r}")
         # MLX has no CUDA graphs or graph batch catalog; graph options and
         # decode_batch_sizes do not apply. The batch limit sizes live state.
-        return Qwen35MlxRunner(
-            checkpoint,
+        mlx_options: dict[str, Any] = dict(
             memory_utilization=memory,
             max_seq_len=context_length,
             max_batch_size=max_batch_size,
+            prefill_chunk_size=prefill_chunk_size,
             include_vision=not spec.text_only,
         )
+        match spec.family:
+            case "inkling2":
+                if draft_tokens:
+                    raise ValueError("the Inkling MLX runner requires draft_tokens=0")
+                from resin_models_mlx.inkling2 import Inkling2MlxRunner
+
+                return Inkling2MlxRunner(checkpoint, **mlx_options)
+            case "qwen3_5" | "qwen3_5_moe":
+                from resin_models_mlx.qwen3_5 import Qwen35MlxRunner
+
+                return Qwen35MlxRunner(
+                    checkpoint, speculative_draft_tokens=draft_tokens, **mlx_options
+                )
+            case _:
+                raise ValueError(f"unsupported MLX model family: {spec.family}")
     common: dict[str, Any] = dict(
         device=device, cuda_graph_prefill=prefill_graph, cuda_graph_decode=decode_graph
     )
@@ -886,11 +990,9 @@ def create_runner(
         shapes = tuple((batch, width) for batch in sorted(set(decode_batch_sizes)))
     common["cuda_graph_decode_shapes"] = shapes if decode_graph != "disabled" else ()
     if spec.family == "gpt_oss":
-        from resin_models_cuda.gpt_oss.cuda import GptOssCudaRunner
-        from resin_models_cuda.gpt_oss.flashinfer import FlashInferSM90MXFP4Kernel
-
         if draft_tokens:
             raise ValueError("GPT-OSS has no draft model; use draft_tokens=0")
+        from resin_models_cuda.gpt_oss.cuda import GptOssCudaRunner
 
         class Runner(GptOssCudaRunner):
             pass
@@ -899,8 +1001,6 @@ def create_runner(
         return Runner(
             checkpoint,
             parallel_groups=groups,
-            kernel_moe=FlashInferSM90MXFP4Kernel(),
-            fast_allreduce=fast_allreduce,
             gpu_memory_utilization=memory,
             **common,
         )
@@ -916,7 +1016,6 @@ def create_runner(
             prefill_chunk_size=prefill_chunk_size,
             expert_backend=expert_backend or spec.expert_backend,
             profile_graph_phases=profile_graph_phases,
-            fast_allreduce=fast_allreduce,
             gpu_memory_utilization=memory,
             **common,
         )
@@ -967,6 +1066,7 @@ def create_runner(
             max_seq_len=context_length,
             max_batch_size=max_batch_size,
             speculative_draft_tokens=draft_tokens,
+            prefill_chunk_size=prefill_chunk_size,
             gpu_memory_utilization=memory,
             kv_cache_dtype="fp8",
             **common,
@@ -985,7 +1085,6 @@ def create_runner(
             prefill_chunk_size=prefill_chunk_size,
             gpu_memory_utilization=memory,
             expert_backend=expert_backend or spec.expert_backend,
-            fast_allreduce=fast_allreduce,
             fused_attention_prologue=True,
             **common,
         )
@@ -1097,6 +1196,22 @@ def create_recipe(
 
         return get_native_recipe(
             spec.family, Tokenizer.from_file(str(path / "tokenizer.json"))
+        )
+    if spec.family == "inkling2":
+        from tokenizers import Tokenizer
+
+        # The native recipe takes the checkpoint's image settings directly.
+        processor_config = path / "processor_config.json"
+        options: dict[str, Any] = {}
+        if processor_config.is_file():
+            config = json.loads(processor_config.read_text())
+            options["media_config"] = config["image_processor"]
+        if spec.text_only:
+            options["text_only"] = True
+        return get_native_recipe(
+            spec.family,
+            Tokenizer.from_file(str(path / "tokenizer.json")),
+            **options,
         )
     if spec.family == "gpt_oss":
         from transformers import AutoTokenizer

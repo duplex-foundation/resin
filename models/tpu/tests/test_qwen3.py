@@ -80,7 +80,7 @@ def _reference_greedy(model: torch.nn.Module, prompt: list[int], count: int):
 def _runner(directory: Path, tp: int = 1, *, prefill_chunk_size=None, **options):
     devices = jax.devices("cpu")
     if len(devices) < tp:
-        pytest.skip(f"needs {tp} host devices; set XLA_FLAGS before importing jax")
+        pytest.skip(f"needs {tp} host devices; set XLA_FLAGS before importing jax")  # ty: ignore[too-many-positional-arguments]
     mesh = make_mesh(tp, devices)
     options.setdefault("quantization", "none")
     options.setdefault("kv_dtype", jnp.float32)
@@ -206,7 +206,7 @@ class TestFp8Weights:
         directory, _ = checkpoint
         devices = jax.devices("cpu")
         if len(devices) < 2:
-            pytest.skip("needs 2 host devices")
+            pytest.skip("needs 2 host devices")  # ty: ignore[too-many-positional-arguments]
 
         def _prompt_and_next_logits(tp: int, *, sp_min_tokens: int = 512) -> np.ndarray:
             mesh = make_mesh(tp, devices)
@@ -356,7 +356,7 @@ class TestFp8Weights:
 
         devices = jax.devices("cpu")
         if len(devices) < 2:
-            pytest.skip("needs 2 host devices")
+            pytest.skip("needs 2 host devices")  # ty: ignore[too-many-positional-arguments]
 
         cfg = Qwen3Config(
             vocab_size=1024,
@@ -638,7 +638,7 @@ class TestFp8Weights:
 
         devices = jax.devices("cpu")
         if len(devices) < 2:
-            pytest.skip("needs 2 host devices")
+            pytest.skip("needs 2 host devices")  # ty: ignore[too-many-positional-arguments]
 
         cfg = Qwen3Config(
             vocab_size=1024,
@@ -902,7 +902,7 @@ class TestFp8Weights:
 
         devices = jax.devices("cpu")
         if len(devices) < 2:
-            pytest.skip("needs 2 host devices")
+            pytest.skip("needs 2 host devices")  # ty: ignore[too-many-positional-arguments]
 
         hd128_dir = tmp_path / "qwen3-decode-modes"
         hd128_dir.mkdir()

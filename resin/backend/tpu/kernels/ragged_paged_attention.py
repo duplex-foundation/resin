@@ -1187,9 +1187,11 @@ def _batched_decode_branch_idx(
     sw_start = 0 if sliding_window is None else jnp.maximum(0, eff_kv - sliding_window)
 
     def _steps(cfg: BatchedDecodeConfig) -> jax.Array:
-        return cdiv(
-            jnp.sum(cdiv(eff_kv, cfg.bkv_sz) - (sw_start // cfg.bkv_sz)),
-            cfg.batch_size,
+        return jnp.asarray(
+            cdiv(
+                jnp.sum(cdiv(eff_kv, cfg.bkv_sz) - (sw_start // cfg.bkv_sz)),
+                cfg.batch_size,
+            )
         )
 
     steps_long = _steps(cfg_long)

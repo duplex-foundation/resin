@@ -1665,7 +1665,7 @@ class TestFp8Matmul:
     def test_tp2_column_and_row_parallel_match_single_device_qwix(self) -> None:
         devices = jax.devices()
         if len(devices) < 2:
-            pytest.skip("needs 2 host devices")
+            pytest.skip("needs 2 host devices")  # ty: ignore[too-many-positional-arguments]
         mesh = Mesh(np.array(devices[:2]), ("tp",))
 
         rng = np.random.default_rng(202)
@@ -3320,7 +3320,7 @@ class TestDecodeMatmulPath:
 
         devices = jax.devices()
         if len(devices) < 2:
-            pytest.skip("needs 2 host devices")
+            pytest.skip("needs 2 host devices")  # ty: ignore[too-many-positional-arguments]
         mesh = Mesh(np.array(devices[:2]), ("tp",))
 
         rng = np.random.default_rng(7788)
@@ -3611,7 +3611,7 @@ class TestDecodeMatmulPath:
 
         devices = jax.devices()
         if len(devices) < 2:
-            pytest.skip("requires at least 2 devices for tp=2 async all-reduce")
+            pytest.skip("requires at least 2 devices for tp=2 async all-reduce")  # ty: ignore[too-many-positional-arguments]
 
         mesh = make_mesh(2, devices[:2])
         row_sharding = NamedSharding(mesh, P(None, "tp"))
@@ -3811,7 +3811,7 @@ class TestDecodeMatmulPath:
 
         devices = jax.devices()
         if len(devices) < 2:
-            pytest.skip("requires at least 2 devices for tp=2 async all-reduce")
+            pytest.skip("requires at least 2 devices for tp=2 async all-reduce")  # ty: ignore[too-many-positional-arguments]
 
         mesh = make_mesh(2, devices[:2])
         row_sharding = NamedSharding(mesh, P(None, "tp"))
@@ -4038,7 +4038,7 @@ class TestDecodeMatmulPath:
 
         devices = jax.devices()
         if len(devices) < 2:
-            pytest.skip("requires at least 2 devices for tp=2 async all-reduce")
+            pytest.skip("requires at least 2 devices for tp=2 async all-reduce")  # ty: ignore[too-many-positional-arguments]
 
         mesh_tp2 = make_mesh(2, devices[:2])
         mesh_tp1 = make_mesh(1, devices[:1])
@@ -4325,7 +4325,7 @@ class TestDecodeMatmulPath:
 
         devices = jax.devices("cpu")
         if len(devices) < 2:
-            pytest.skip("requires at least 2 CPU devices")
+            pytest.skip("requires at least 2 CPU devices")  # ty: ignore[too-many-positional-arguments]
 
         mesh = make_mesh(2, devices)
         row_sharding = NamedSharding(mesh, P(None, "tp"))
@@ -6043,7 +6043,7 @@ class TestTpuHardwareMosaic:
         )
 
         if len(jax.devices()) < 2:
-            pytest.skip("requires 2 TPU cores for tp=2 async all-reduce")
+            pytest.skip("requires 2 TPU cores for tp=2 async all-reduce")  # ty: ignore[too-many-positional-arguments]
 
         hidden_size = 5120
         q_width = 8192
@@ -6226,7 +6226,7 @@ class TestTpuHardwareMosaic:
         )
 
         if len(jax.devices()) < 2:
-            pytest.skip("requires 2 TPU cores for tp=2 async all-reduce")
+            pytest.skip("requires 2 TPU cores for tp=2 async all-reduce")  # ty: ignore[too-many-positional-arguments]
 
         hidden_size = 5120
         q_width = 8192

@@ -53,7 +53,7 @@ image = build_modal_image(
 ).add_local_file(
     ROOT / "deploy/modal_serve.py", "/root/deploy/modal_serve.py", copy=True
 )
-app = modal.App(MODEL.app_name or f"resin-{MODEL.label}", image=image, volumes=volumes)
+app = modal.App(f"resin-{MODEL.name}", image=image, volumes=volumes)
 _http_server_processes: list[object] = []
 
 
@@ -88,13 +88,9 @@ def _warmup(engine, recipe, spec, rank: int) -> None:
                 ).copy()
                 parts = [Image(source=pixels), Text("Name one visible color.")]
             prompt = recipe.render([Message(Role.USER, parts)])
-            inputs = (
-                {"media": prompt.media}
-                if image_input
-                else {"token_ids": prompt.token_ids}
-            )
             lease = engine.submit(
-                **inputs,
+                token_ids=prompt.token_ids,
+                media=prompt.media,
                 sampling_params=SamplingParams(
                     max_output_tokens=64,
                     stop_token_ids=recipe.stop_token_ids,
@@ -145,7 +141,6 @@ def _serve_rank(rank: int, port: int, model: str) -> None:
         max_batch_size=spec.max_batch_size,
         prefill_chunk_size=spec.prefill_chunk_size,
         draft_tokens=spec.draft_tokens,
-        fast_allreduce=spec.family in {"gpt_oss", "inkling2"},
     )
     if capacity := getattr(runner, "cache_capacity_plan", None):
         print(f"[serve] {spec.name} rank {rank} cache: {capacity}", flush=True)
@@ -244,14 +239,10 @@ def _monitor_process_context(process_context: Any, label: str) -> None:
     timeout=24 * 60 * 60,
     startup_timeout=60 * 60,
     scaledown_window=15 * 60,
-    max_containers=1,
 )
-@modal.concurrent(
-    max_inputs=MODEL.max_batch_size * MODEL.attn_dp,
-    target_inputs=MODEL.max_batch_size * MODEL.attn_dp,
-)
+@modal.concurrent(max_inputs=256, target_inputs=64)
 @modal.web_server(
-    8000, startup_timeout=60 * 60, label=MODEL.label, requires_proxy_auth=False
+    8000, startup_timeout=60 * 60, label=MODEL.name, requires_proxy_auth=False
 )
 def serve() -> None:
     import resin

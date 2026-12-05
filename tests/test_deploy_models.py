@@ -1,6 +1,9 @@
 """Shared serving/benchmark configuration preserves runner and checkpoint contracts."""
 
 import importlib
+import json
+import re
+import sys
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,6 +24,12 @@ from deploy.models import (
 )
 
 
+def test_model_preset_names_are_hyphenated_identifiers():
+    for key, spec in MODEL_SPECS.items():
+        assert key == spec.name
+        assert re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", key), key
+
+
 @pytest.mark.parametrize("spec", MODEL_SPECS.values(), ids=lambda spec: spec.name)
 def test_cuda_scorer_cache_is_persisted_for_every_deployment(spec):
     env = image_environment(spec)
@@ -33,7 +42,7 @@ def test_cuda_scorer_cache_is_persisted_for_every_deployment(spec):
         assert Path(env[key]).is_relative_to(spec.kernel_mount)
 
 
-@pytest.mark.parametrize("name", ["gemma4", "gemma4-e2b", "deepseek-v41"])
+@pytest.mark.parametrize("name", ["gemma4-31b", "gemma4-e2b", "deepseek-v41"])
 def test_runtime_prepares_persistent_cute_cache(tmp_path, name):
     spec = replace(get_model(name), kernel_mount=str(tmp_path))
     prepare_runtime(spec)
@@ -42,30 +51,45 @@ def test_runtime_prepares_persistent_cute_cache(tmp_path, name):
     assert Path(env["CUTE_DSL_CACHE_DIR"]).is_dir()
 
 
-@pytest.mark.parametrize("name", ["ornith-1.0-35b", "qwen3.5-0.8b-mlx"])
-def test_mlx_factory_constructs_single_device_runner(monkeypatch, tmp_path, name):
-    pytest.importorskip("mlx.core")
+@pytest.mark.parametrize(
+    "name,module_name,runner_name",
+    [
+        ("ornith10-35b-mlx", "qwen3_5", "Qwen35MlxRunner"),
+        ("qwen35-08b-mlx", "qwen3_5", "Qwen35MlxRunner"),
+        ("qwen35-08b-mtp-mlx", "qwen3_5", "Qwen35MlxRunner"),
+        ("qwen38-27b-mlx", "qwen3_5", "Qwen35MlxRunner"),
+        ("inkling2-mini-mlx", "inkling2", "Inkling2MlxRunner"),
+    ],
+)
+def test_mlx_factory_constructs_single_device_runner(
+    monkeypatch, tmp_path, name, module_name, runner_name
+):
     spec = get_model(name)
-    module = importlib.import_module("resin_models_mlx.qwen3_5")
     calls = []
-    monkeypatch.setattr(
-        module,
-        "Qwen35MlxRunner",
-        lambda *args, **kwargs: calls.append((args, kwargs)),
-    )
 
-    def create(**overrides):
+    def record(*args, **kwargs):
+        calls.append((args, kwargs))
+
+    module = SimpleNamespace(**{runner_name: record})
+    monkeypatch.setitem(sys.modules, f"resin_models_mlx.{module_name}", module)
+
+    def create(model=spec, **overrides):
         options: dict[str, Any] = dict(
             device="mps",
             context_length=8192,
             max_batch_size=8,
-            prefill_chunk_size=4096,
-            draft_tokens=0,
+            prefill_chunk_size=spec.prefill_chunk_size,
+            draft_tokens=spec.draft_tokens,
         )
-        return create_runner(spec, checkpoint, **(options | overrides))
+        return create_runner(model, checkpoint, **(options | overrides))
 
     checkpoint = tmp_path / spec.name
     create()
+    draft_options = (
+        {"speculative_draft_tokens": spec.draft_tokens}
+        if module_name == "qwen3_5"
+        else {}
+    )
     assert calls == [
         (
             (checkpoint,),
@@ -73,18 +97,26 @@ def test_mlx_factory_constructs_single_device_runner(monkeypatch, tmp_path, name
                 "memory_utilization": spec.gpu_memory_utilization,
                 "max_seq_len": 8192,
                 "max_batch_size": 8,
+                "prefill_chunk_size": 8192,
                 "include_vision": not spec.text_only,
+                **draft_options,
             },
         )
     ]
-    with pytest.raises(ValueError, match="use draft_tokens=0"):
-        create(draft_tokens=4)
-    with pytest.raises(ValueError, match="use draft_tokens=0"):
+    create(model=replace(spec, text_only=True))
+    assert calls[-1][1]["include_vision"] is False
+    if module_name == "inkling2":
+        with pytest.raises(ValueError, match="requires draft_tokens=0"):
+            create(draft_tokens=4)
+    else:
+        create(draft_tokens=0)
+        assert calls[-1][1]["speculative_draft_tokens"] == 0
+    with pytest.raises(ValueError, match="no separate assistant checkpoint"):
         create(draft_tokens=1, assistant_checkpoint=tmp_path / "mtp")
     with pytest.raises(ValueError, match="one Apple Silicon device"):
         create(groups=object())
-    with pytest.raises(ValueError, match="4096-token chunks"):
-        create(prefill_chunk_size=8192)
+    create(prefill_chunk_size=4096)
+    assert calls[-1][1]["prefill_chunk_size"] == 4096
     with pytest.raises(ValueError, match="expert_backend"):
         create(expert_backend="flashinfer")
     # MLX presets have no managed volume; their checkpoint is always explicit.
@@ -94,14 +126,14 @@ def test_mlx_factory_constructs_single_device_runner(monkeypatch, tmp_path, name
             device="mps",
             context_length=8192,
             max_batch_size=8,
-            prefill_chunk_size=4096,
+            prefill_chunk_size=spec.prefill_chunk_size,
             draft_tokens=0,
         )
 
 
 @pytest.mark.parametrize(
     "name,expected_recipe",
-    [("ornith-1.0-35b", "ornith"), ("qwen3.5-0.8b-mlx", "qwen3_5")],
+    [("ornith10-35b-mlx", "ornith"), ("qwen35-08b-mlx", "qwen3_5")],
 )
 def test_mlx_presets_use_matching_media_capabilities(
     monkeypatch, tmp_path, name, expected_recipe
@@ -111,7 +143,7 @@ def test_mlx_presets_use_matching_media_capabilities(
     from tokenizers.models import WordLevel
 
     import resin.recipe
-    from resin.recipe import Image, Message, Qwen35Media, Role, Text
+    from resin.recipe import Image, Media, Message, Role, Text
 
     tokenizer = Tokenizer(WordLevel({"[UNK]": 0}, unk_token="[UNK]"))
     tokenizer.add_special_tokens(
@@ -147,9 +179,8 @@ def test_mlx_presets_use_matching_media_capabilities(
         with pytest.raises(ValueError, match="does not support media"):
             recipe.render([Message(Role.USER, [image])])
     else:
-        assert isinstance(
-            recipe.render([Message(Role.USER, [image])]).media, Qwen35Media
-        )
+        items = recipe.render([Message(Role.USER, [image])]).media
+        assert items and isinstance(items[0], Media)
 
 
 def make_checkpoint(path, required_files):
@@ -157,7 +188,12 @@ def make_checkpoint(path, required_files):
     for name in required_files:
         target = path / name
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text("{}")
+        contents = (
+            {"weight_map": {"weight": "model.safetensors"}}
+            if name == "model.safetensors.index.json"
+            else {}
+        )
+        target.write_text(json.dumps(contents))
     (path / "model.safetensors").write_bytes(b"weights")
 
 
@@ -199,7 +235,7 @@ def test_local_checkpoint_override_needs_no_volume_marker(monkeypatch, tmp_path)
 def test_inkling2_rejects_unsupported_runtime_options(draft, groups):
     with pytest.raises(ValueError, match="target-only or seven-token"):
         create_runner(
-            "inkling2",
+            "inkling2-small",
             device="cuda:0",
             groups=groups,
             context_length=1024,
@@ -214,26 +250,69 @@ def test_inkling2_factory_enables_qualified_attention_prologue(monkeypatch):
 
     monkeypatch.setattr(cuda, "Inkling2CudaRunner", lambda *args, **kwargs: kwargs)
     options = create_runner(
-        "inkling2",
+        "inkling2-small",
         device="cuda:0",
         context_length=1024,
         max_batch_size=1,
         prefill_chunk_size=4096,
         draft_tokens=7,
         expert_backend="cute-dsl",
-        fast_allreduce=True,
     )
     assert options["fused_attention_prologue"] is True
     assert options["expert_backend"] == "cute-dsl"
-    assert options["fast_allreduce"] is True
+
+
+@pytest.mark.parametrize(
+    "name", ["inkling2-small", "inkling2-mini", "inkling2-mini-mlx"]
+)
+def test_inkling2_recipe_uses_checkpoint_tokenizer_and_image_settings(tmp_path, name):
+    import numpy as np
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+
+    from resin.recipe import Image, Message, Role, Text
+
+    tokenizer = Tokenizer(WordLevel({"[UNK]": 0}, unk_token="[UNK]"))
+    tokenizer.add_special_tokens(
+        [
+            "<|message_system|>",
+            "<|message_user|>",
+            "<|message_model|>",
+            "<|content_text|>",
+            "<|content_image|>",
+            "<|content_thinking|>",
+            "<|content_model_end_sampling|>",
+            "<|end_message|>",
+            "<|unused_200054|>",
+        ]
+    )
+    tokenizer.save(str(tmp_path / "tokenizer.json"))
+    (tmp_path / "processor_config.json").write_text(
+        json.dumps({"image_processor": {"size": {"height": 8, "width": 8}}})
+    )
+
+    recipe = create_recipe(name, tmp_path)
+    assert recipe.input_modalities == ["text", "image"]
+    image = Image.from_rgb(np.zeros((9, 2, 3), dtype=np.float32))
+    prompt = recipe.render([Message(Role.USER, [image, Text("Describe this.")])])
+    image_token = tokenizer.token_to_id("<|unused_200054|>")
+    assert prompt.token_ids.tolist().count(image_token) == 2
+    assert len(prompt.media) == 1
+    assert prompt.media[0].image.shape == (16, 8, 3)
+    if name == "inkling2-mini-mlx":
+        text_only = create_recipe(replace(get_model(name), text_only=True), tmp_path)
+        assert text_only.input_modalities == ["text"]
+        text_only.render([Message(Role.USER, [Text("hello")])])
+        with pytest.raises(ValueError, match="does not support media"):
+            text_only.render([Message(Role.USER, [image])])
 
 
 @pytest.mark.parametrize(
     "model,gpu",
     [
-        ("gemma4", "B200"),
-        ("qwen3_5", "B300"),
-        ("inkling2", "H200"),
+        ("gemma4-31b", "B200"),
+        ("qwen38-27b", "B300"),
+        ("inkling2-small", "H200"),
         ("deepseek-v41", "H100"),
     ],
 )
@@ -250,7 +329,11 @@ def test_gpt_gpu_override_preserves_sm90_kernel_architecture(gpu):
 
 @pytest.mark.parametrize(
     "maximum,expected",
-    [(3, (1, 2, 3)), (8, (1, 2, 4, 8)), (17, (1, 2, 4, 8, 12, 16, 17))],
+    [
+        (3, (1, 2, 3)),
+        (8, (1, 2, 3, 4, 6, 8)),
+        (17, (1, 2, 3, 4, 6, 8, 12, 16, 17)),
+    ],
 )
 def test_glm_default_target_and_mtp_catalogs_match_physical_batches(
     monkeypatch, maximum, expected
@@ -265,7 +348,7 @@ def test_glm_default_target_and_mtp_catalogs_match_physical_batches(
     monkeypatch.setattr(module, "Glm53FlashCudaRunner", Runner)
     for drafts in (0, 1, 3, 7):
         create_runner(
-            "glm-5.3-flash",
+            "glm53-flash",
             device="cuda:0",
             context_length=4096,
             max_batch_size=maximum,
@@ -307,7 +390,7 @@ def test_glm_explicit_catalog_and_disabled_override_remain_authoritative(
     monkeypatch.setattr(module, "Glm53FlashCudaRunner", Runner)
     for drafts in (0, 3):
         create_runner(
-            "glm-5.3-flash",
+            "glm53-flash",
             device="cuda:0",
             context_length=4096,
             max_batch_size=8,
@@ -335,7 +418,7 @@ def test_glm_serving_checkpoints_allow_real_engine_prefix_reuse(
     from resin.models.glm5_3_flash.config import Glm53Config
     from resin_models_cuda.glm5_3_flash.cache import CacheGeometry
 
-    spec = get_model("glm-5.3-flash")
+    spec = get_model("glm53-flash")
     chunk = spec.prefill_chunk_size if checkpoint == "serving" else spec.context_length
     geometry = CacheGeometry.from_config(
         Glm53Config(), state_tokens=chunk, include_mtp=include_mtp
@@ -403,7 +486,9 @@ def test_glm_serving_checkpoints_allow_real_engine_prefix_reuse(
         assert second.take_result() == [len(prompt)]
 
 
-@pytest.mark.parametrize("name", ["ornith-1.0-35b", "qwen3.5-0.8b-mlx"])
+@pytest.mark.parametrize(
+    "name", ["ornith10-35b-mlx", "qwen35-08b-mlx", "inkling2-mini-mlx"]
+)
 def test_local_presets_require_an_explicit_checkpoint(tmp_path, name):
     spec = get_model(name)
     with pytest.raises(ValueError, match="runs locally"):
@@ -413,3 +498,15 @@ def test_local_presets_require_an_explicit_checkpoint(tmp_path, name):
     checkpoint = tmp_path / name
     make_checkpoint(checkpoint, spec.checkpoint.required_files)
     assert require_checkpoint(spec, checkpoint=checkpoint) == checkpoint
+
+
+@pytest.mark.parametrize(
+    "name,ceiling",
+    [
+        ("ornith10-35b-mlx", 262_144),
+        ("qwen35-08b-mlx", 262_144),
+        ("inkling2-mini-mlx", 1_048_576),
+    ],
+)
+def test_mlx_presets_use_checkpoint_context_ceiling(name, ceiling):
+    assert get_model(name).context_length == ceiling

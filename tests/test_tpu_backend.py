@@ -228,22 +228,22 @@ class TestPlanCapacity:
         plan = plan_capacity(
             [self.SPEC],
             _chip(16.7),
-            memory_utilization=0.98,  # ty: ignore[invalid-argument-type]
+            memory_utilization=0.98,
         )
         assert plan.overhead_bytes == 0
         assert plan.parent_capacity >= 4_800
 
     def test_default_tops_up_to_the_minimum_headroom(self) -> None:
         mesh = _chip(16.7)
-        plan = plan_capacity([self.SPEC], mesh, memory_utilization=0.995)  # ty: ignore[invalid-argument-type]
+        plan = plan_capacity([self.SPEC], mesh, memory_utilization=0.995)
         assert plan.protected_free_bytes + plan.overhead_bytes == MIN_HEADROOM_BYTES
 
     def test_explicit_workspace_replaces_the_default(self) -> None:
         mesh = _chip(16.7)
-        default = plan_capacity([self.SPEC], mesh, memory_utilization=0.98)  # ty: ignore[invalid-argument-type]
+        default = plan_capacity([self.SPEC], mesh, memory_utilization=0.98)
         explicit = plan_capacity(
             [self.SPEC],
-            mesh,  # ty: ignore[invalid-argument-type]
+            mesh,
             memory_utilization=0.98,
             workspace_bytes=8 * 1024**3,
         )
@@ -471,7 +471,7 @@ class TestDefaultImpl:
             def missing_dependency(name):
                 raise ModuleNotFoundError(name=missing)
 
-            module.__getattr__ = missing_dependency
+            setattr(module, "__getattr__", missing_dependency)
         monkeypatch.setitem(sys.modules, attention._KERNEL_MODULE, module)
         with pytest.raises(ImportError):
             attention.default_impl()

@@ -29,7 +29,7 @@ def _root() -> Path:
     raw = os.environ.get("RESIN_QWEN3_FIXTURES")
     if not raw or not Path(raw).is_dir():
         pytest.skip(
-            "set RESIN_QWEN3_FIXTURES to the generated Qwen3-32B fixture directory"
+            "set RESIN_QWEN3_FIXTURES to the generated Qwen3-32B fixture directory"  # ty: ignore[too-many-positional-arguments]
         )
     return Path(raw)
 

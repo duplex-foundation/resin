@@ -92,6 +92,7 @@ def main(argv=None) -> None:
         ),
     )
     slabs = engine.cache_parent_capacity
+    assert slabs is not None and engine.cache_layout is not None
     group = engine.cache_layout.groups[0]
     tokens = slabs * group.block_tokens * group.blocks_per_slab
     print(f"[serve] kv pool: {slabs} slabs = {tokens} tokens", flush=True)

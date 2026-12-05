@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
-from collections import OrderedDict
-from collections.abc import Callable
 from functools import cache
 
 import mlx.core as mx
 import numpy as np
+from numpy.typing import NDArray
 
 from resin import BatchPlan
-from resin.recipe import Qwen35Media
+from resin.models.vision import mrope_positions
+from resin_models_mlx.media import ImageEncoder
 
 
 @cache
@@ -54,59 +54,15 @@ def apply_mrope(
     return mx.concatenate([rotated, value[..., rotary_dim:]], axis=-1)
 
 
-class MediaEncoder:
-    """Bounded immutable vision features; the Engine owns request lifetimes.
-
-    Entries contain only features and content digests, never media objects or
-    request IDs. A new chunk can reuse an image independently of prefix reuse.
-    """
-
-    def __init__(
-        self,
-        visual: Callable[[mx.array, np.ndarray], mx.array],
-        hidden_size: int,
-        *,
-        max_entries: int = 64,
-        max_bytes: int = 256 << 20,
-    ) -> None:
-        if max_entries < 0 or max_bytes < 0:
-            raise ValueError("vision cache limits must be nonnegative")
-        self.visual = visual
-        self.hidden_size = hidden_size
-        self.max_entries = max_entries
-        self.max_bytes = max_bytes
-        self._features: OrderedDict[str, mx.array] = OrderedDict()
-        self.size_bytes = 0
-
-    def features(self, media: Qwen35Media) -> mx.array:
-        cached = self._features.get(media.digest)
-        if cached is not None:
-            self._features.move_to_end(media.digest)
-            return cached
-        features = self.visual(
-            mx.array(media.pixel_values).astype(mx.bfloat16), media.image_grid_thw
-        )
-        if features.shape != (len(media.image_positions), self.hidden_size):
-            raise ValueError("Qwen vision features do not match image placeholders")
-        mx.eval(features)
-        size = features.nbytes
-        if self.max_entries > 0 and size <= self.max_bytes:
-            while self._features and (
-                len(self._features) >= self.max_entries
-                or self.size_bytes + size > self.max_bytes
-            ):
-                _, previous = self._features.popitem(last=False)
-                self.size_bytes -= previous.nbytes
-            self._features[media.digest] = features
-            self.size_bytes += size
-        return features
+class MediaEncoder(ImageEncoder):
+    """Place image features and construct Qwen's three-axis rotary positions."""
 
     def prepare(
         self,
         plan: BatchPlan,
-        rows: np.ndarray,
-        token_ids: np.ndarray,
-        contexts: np.ndarray,
+        rows: NDArray[np.int64],
+        token_ids: NDArray[np.int64],
+        contexts: NDArray[np.int64],
         embeddings: mx.array,
     ) -> tuple[mx.array, mx.array | None]:
         """Merge a scheduled prompt slice and construct positions for its tokens."""
@@ -118,28 +74,10 @@ class MediaEncoder:
             media = plan.media[int(row)]
             if media is None:
                 continue
-            if not isinstance(media, Qwen35Media):
-                raise TypeError("Qwen35MlxRunner media must be Qwen35Media")
             has_media = True
             columns = absolute[selected]
-            positions[:, selected] = columns + media.rope_delta
-            prompt = (columns >= 0) & (columns < len(media.token_ids))
-            if np.any(prompt):
-                expected = np.asarray(media.token_ids)[columns[prompt]]
-                if not np.array_equal(token_ids[selected, prompt], expected):
-                    raise ValueError(
-                        "scheduled token does not match Qwen35Media prompt"
-                    )
-                positions[:, selected][:, prompt] = media.position_ids[
-                    :, columns[prompt]
-                ]
-            image_positions = np.asarray(media.image_positions)
-            inside = (image_positions >= columns[0]) & (image_positions <= columns[-1])
-            if np.any(inside):
-                feature_indices = np.flatnonzero(inside)
-                query_indices = image_positions[inside] - columns[0]
-                features = self.features(media).astype(embeddings.dtype)
-                embeddings[selected, mx.array(query_indices)] = features[
-                    mx.array(feature_indices)
-                ]
+            positions[:, selected] = mrope_positions(
+                media, columns, self.patch_size, self.merge_size
+            )
+            embeddings = self.insert(embeddings, media, int(columns[0]), row=selected)
         return embeddings, mx.array(positions) if has_media else None
