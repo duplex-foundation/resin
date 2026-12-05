@@ -160,3 +160,24 @@ def test_raw_prompts_require_a_native_recipe():
         with post(base, request_body()) as response:
             assert response.status == 200
         assert errors == []
+
+
+def test_silent_first_token_emits_empty_chunk_on_completion_stream():
+    server, _, _ = serve_scripted("$ab")
+    with server as (_, _, _, errors, base, _):
+        body = {
+            "model": "test",
+            "prompt": "hi",
+            "max_tokens": 3,
+            "ignore_eos": True,
+            "stream": True,
+        }
+        with send(base, "/v1/completions", body) as response:
+            chunks = events(response)
+        texts = [
+            (c["choices"][0]["text"], c["choices"][0]["finish_reason"])
+            for c in chunks
+            if c["choices"]
+        ]
+        assert texts == [("", None), ("a", None), ("b", None), ("", "length")]
+        assert errors == []

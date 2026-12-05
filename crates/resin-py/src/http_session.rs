@@ -618,16 +618,12 @@ impl Session {
                 Ok(events) => {
                     request.stream.events = events;
                     request.stream.scores = scores;
-                    // A first token that decodes to no text still has to reach
-                    // the client now: clients time the first chunk, not the
-                    // first character. Sent outside the stream buffer so
-                    // coalescing and score delivery are unchanged.
+                    // A first token that produces no semantic output still
+                    // signals OpenAI streams now so clients that time TTFT on
+                    // the first chunk do not wait for the first visible text.
                     let delivered_empty = !first_token
                         || !request.stream.events.is_empty()
-                        || send(GenerationEvent::TextDelta {
-                            delta: String::new(),
-                            logprobs: Vec::new(),
-                        });
+                        || send(GenerationEvent::SilentFirstToken);
                     delivered_empty
                         && (!request
                             .stream
