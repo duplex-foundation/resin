@@ -1793,3 +1793,168 @@ async fn slow_first_event_on_openai_streams_has_no_sse_comment_line() {
         assert!(text.contains("hi"), "{path}: {text}");
     }
 }
+
+fn silent_first_token_router(include_text: bool) -> axum::Router {
+    let (jobs, mut receiver) = mpsc::channel::<GenerationJob>(4);
+    tokio::spawn(async move {
+        while let Some(job) = receiver.recv().await {
+            let _ = job
+                .events
+                .try_send(GenerationEvent::Started { input_tokens: 2 });
+            let _ = job.events.try_send(GenerationEvent::SilentFirstToken);
+            let _ = job
+                .events
+                .try_send(GenerationEvent::ReasoningDelta("plan".to_owned()));
+            if include_text {
+                let _ = job.events.try_send(GenerationEvent::TextDelta {
+                    delta: "ok".to_owned(),
+                    logprobs: vec![],
+                });
+            } else {
+                let _ = job.events.try_send(GenerationEvent::ToolCallStart {
+                    index: 0,
+                    id: "call_0".to_owned(),
+                    name: "lookup".to_owned(),
+                });
+                let _ = job
+                    .events
+                    .try_send(GenerationEvent::ToolCallArgumentsDelta {
+                        index: 0,
+                        delta: "{}".to_owned(),
+                    });
+            }
+            let _ = job.events.try_send(GenerationEvent::Finished {
+                reason: FinishReason::Stop,
+                input_tokens: 2,
+                cached_tokens: 0,
+                output_tokens: 3,
+                elapsed_ms: 10.0,
+                generation_elapsed_ms: 5.0,
+                time_to_first_token_ms: 5.0,
+            });
+        }
+    });
+    router("test-model", jobs, None, RouteConfig::default(), None)
+}
+
+#[tokio::test]
+async fn silent_first_token_emits_empty_chunk_only_on_openai_chat_and_completions_streams() {
+    let completion_events = stream_events(
+        silent_first_token_router(true),
+        completion_request(json!({"prompt": "hi", "stream": true})),
+    )
+    .await;
+    let texts: Vec<&str> = completion_events
+        .iter()
+        .filter_map(|event| event["choices"][0]["text"].as_str())
+        .collect();
+    assert_eq!(texts, ["", "ok", ""]);
+    assert!(completion_events[0]["choices"][0]["finish_reason"].is_null());
+
+    let chat_events = stream_events(
+        silent_first_token_router(true),
+        generation_request("/v1/chat/completions", true),
+    )
+    .await;
+    let deltas: Vec<&Value> = chat_events
+        .iter()
+        .map(|event| &event["choices"][0]["delta"])
+        .collect();
+    assert_eq!(
+        deltas,
+        vec![
+            &json!({"role": "assistant", "content": ""}),
+            &json!({"content": ""}),
+            &json!({"reasoning_content": "plan"}),
+            &json!({"content": "ok"}),
+            &json!({}),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn silent_first_token_adds_no_empty_item_or_block_on_responses_and_messages() {
+    for include_text in [false, true] {
+        let expected_response_types: Vec<&str> = if include_text {
+            vec!["reasoning", "message"]
+        } else {
+            vec!["reasoning", "function_call"]
+        };
+        let (status, body) = json_response(
+            silent_first_token_router(include_text),
+            generation_request("/v1/responses", false),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let types: Vec<&str> = body["output"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(types, expected_response_types);
+
+        let response_events = stream_events(
+            silent_first_token_router(include_text),
+            generation_request("/v1/responses", true),
+        )
+        .await;
+        let added: Vec<(u64, &str)> = response_events
+            .iter()
+            .filter(|event| event["type"] == "response.output_item.added")
+            .map(|event| {
+                (
+                    event["output_index"].as_u64().unwrap(),
+                    event["item"]["type"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        let expected_added: Vec<(u64, &str)> = expected_response_types
+            .iter()
+            .enumerate()
+            .map(|(index, kind)| (index as u64, *kind))
+            .collect();
+        assert_eq!(added, expected_added);
+
+        let expected_message_types: Vec<&str> = if include_text {
+            vec!["thinking", "text"]
+        } else {
+            vec!["thinking", "tool_use"]
+        };
+        let (status, body) = json_response(
+            silent_first_token_router(include_text),
+            generation_request("/v1/messages", false),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let block_types: Vec<&str> = body["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|block| block["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(block_types, expected_message_types);
+
+        let message_events = stream_events(
+            silent_first_token_router(include_text),
+            generation_request("/v1/messages", true),
+        )
+        .await;
+        let starts: Vec<(u64, &str)> = message_events
+            .iter()
+            .filter(|event| event["type"] == "content_block_start")
+            .map(|event| {
+                (
+                    event["index"].as_u64().unwrap(),
+                    event["content_block"]["type"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        let expected_starts: Vec<(u64, &str)> = expected_message_types
+            .iter()
+            .enumerate()
+            .map(|(index, kind)| (index as u64, *kind))
+            .collect();
+        assert_eq!(starts, expected_starts);
+    }
+}

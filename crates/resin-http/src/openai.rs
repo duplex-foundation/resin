@@ -348,6 +348,7 @@ fn chat_stream(
         while let Some(event) = receiver.recv().await {
             let value = match event {
                 GenerationEvent::Started { .. } => chat_chunk(&request, created, json!({"role": "assistant", "content": ""}), None),
+                GenerationEvent::SilentFirstToken => chat_chunk(&request, created, json!({"content": ""}), None),
                 GenerationEvent::ReasoningDelta(delta) => chat_chunk(&request, created, json!({"reasoning_content": delta}), None),
                 GenerationEvent::TextDelta { delta, logprobs } => {
                     let mut chunk = chat_chunk(&request, created, json!({"content": delta}), None);
@@ -532,6 +533,9 @@ fn completion_stream(
         let created = unix_seconds();
         while let Some(event) = receiver.recv().await {
             match event {
+                GenerationEvent::SilentFirstToken => {
+                    yield Ok(Event::default().data(completion_chunk(&request, created, "", None).to_string()));
+                }
                 GenerationEvent::TextDelta { delta, .. } => {
                     yield Ok(Event::default().data(completion_chunk(&request, created, &delta, None).to_string()));
                 }
@@ -851,7 +855,9 @@ fn responses_stream(
                 GenerationEvent::Logprobs(tokens) => {
                     yield Ok(Event::default().data(event_json("resin.generation_logprobs.delta", sequence, json!({"logprobs": tokens})).to_string())); sequence += 1;
                 }
-                GenerationEvent::FirstToken | GenerationEvent::StopSequence(_) => continue,
+                GenerationEvent::FirstToken
+                | GenerationEvent::SilentFirstToken
+                | GenerationEvent::StopSequence(_) => continue,
                 GenerationEvent::PromptLogprobs(tokens) => {
                     yield Ok(Event::default().data(event_json("resin.prompt_logprobs", sequence, json!({"logprobs": tokens})).to_string())); sequence += 1;
                 }

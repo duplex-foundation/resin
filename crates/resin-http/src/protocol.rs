@@ -82,6 +82,10 @@ pub enum GenerationEvent {
     /// Internal observation of the first raw output token, before stream
     /// coalescing and parser buffering. HTTP protocol adapters omit this event.
     FirstToken,
+    /// The first generated token produced no semantic output. OpenAI streaming
+    /// completions and chat emit one empty chunk; Responses, Anthropic, and
+    /// non-streaming responses ignore it.
+    SilentFirstToken,
     Started {
         input_tokens: usize,
     },
@@ -256,7 +260,9 @@ impl ResponseAccumulator {
                 self.generation_elapsed_ms = *generation_elapsed_ms;
                 self.time_to_first_token_ms = *time_to_first_token_ms;
             }
-            GenerationEvent::FirstToken | GenerationEvent::Error { .. } => {}
+            GenerationEvent::FirstToken
+            | GenerationEvent::SilentFirstToken
+            | GenerationEvent::Error { .. } => {}
         }
     }
 }

@@ -24,7 +24,7 @@ class Recipe:
     tokenizer = None
     stop_token_ids = []
 
-    def __init__(self, pieces, *, eos=None, silent=()):
+    def __init__(self, pieces, *, eos=None, silent=(), reasoning=()):
         backend = _byte_tokenizer()
         backend.add_tokens(pieces)
         self.tokenizer = resin.recipe.Tokenizer(backend)
@@ -33,12 +33,18 @@ class Recipe:
         self.eos = self.tokenizer.token_to_id(eos) if eos else None
         self.stop_token_ids = [] if self.eos is None else [self.eos]
         self.silent = silent
+        self.reasoning = set(reasoning)
 
     def render(self, messages, *, tools=(), options=None):
         return resin.recipe.RenderedPrompt([0])
 
     def create_parser(self, prompt):
-        pieces, eos, silent = self.pieces, self.eos, self.silent
+        pieces, eos, silent, reasoning = (
+            self.pieces,
+            self.eos,
+            self.silent,
+            self.reasoning,
+        )
 
         class Parser:
             position = 0
@@ -49,12 +55,16 @@ class Recipe:
                     position, self.position = self.position, self.position + 1
                     if token != eos and pieces[token] not in silent:
                         text = pieces[token]
-                        length = len(text.encode())
-                        output.append(
-                            resin.recipe.TextDelta(
-                                text, token_spans=[(position, 0, length, 0, length)]
+                        if text in reasoning:
+                            output.append(resin.recipe.ReasoningDelta(text))
+                        else:
+                            length = len(text.encode())
+                            output.append(
+                                resin.recipe.TextDelta(
+                                    text,
+                                    token_spans=[(position, 0, length, 0, length)],
+                                )
                             )
-                        )
                 return output
 
         return Parser()
@@ -165,7 +175,7 @@ def assert_scores(events, expected_ids):
         [-(index + 1) / 10 for index in range(len(raw))]
     )
     for _, data in text_events(events):
-        assert score_bytes(data.get("logprobs", [])) == data["delta"].encode()
+        assert score_bytes(data["logprobs"]) == data["delta"].encode()
 
 
 @pytest.mark.parametrize(
@@ -239,11 +249,17 @@ def test_silent_first_token_sends_one_empty_chunk_and_later_silent_tokens_none()
         _,
     ):
         admit_and_wait(session, admission("silent", 3))
-        deltas = [
-            [data["delta"] for _, data in text_events(tick(session, engine))]
-            for _ in range(3)
+        steps = [tick(session, engine) for _ in range(3)]
+        types = [
+            [
+                event["type"]
+                for _, event in step
+                if event["type"] in ("silent_first_token", "text_delta")
+            ]
+            for step in steps
         ]
-        assert deltas == [[""], [], ["a"]]
+        assert types == [["silent_first_token"], [], ["text_delta"]]
+        assert [data["delta"] for _, data in text_events(steps[2])] == ["a"]
 
 
 def test_native_session_rejects_zero_interval():
@@ -398,3 +414,124 @@ def test_actual_sse_delivery_batches_text_and_preserves_full_response(api, monke
                 assert not engine.poisoned and errors == []
     if results:
         assert all(result == results[0] for result in results)
+
+
+def test_silent_first_token_only_adds_empty_chunk_on_openai_chat_and_never_corrupts_responses_or_messages():
+    recipe = Recipe(["~", "plan", "ok"], silent=("~",), reasoning=("plan",))
+    script = [[token] for token in recipe.ids]
+
+    # OpenAI streaming chat gets one empty content delta after the role chunk.
+    with lifecycle.running_server(Runner(script), recipe) as (_, _, _, errors, base, _):
+        body = {
+            "model": "test",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 3,
+            "stream": True,
+        }
+        with request(base, "/v1/chat/completions", body) as response:
+            chunks = events(io.BytesIO(response.read()))
+        deltas = [chunk["choices"][0]["delta"] for chunk in chunks if chunk["choices"]]
+        assert deltas[:4] == [
+            {"role": "assistant", "content": ""},
+            {"content": ""},
+            {"reasoning_content": "plan"},
+            {"content": "ok"},
+        ]
+        assert errors == []
+
+    # OpenAI /v1/responses (streaming and non-streaming) emits no empty leading message item.
+    for pieces, expected_stream_types, expected_deltas in (
+        (["~", "plan", "ok"], ["reasoning", "message"], ["ok"]),
+        (["~", "plan"], ["reasoning"], []),
+    ):
+        case_recipe = Recipe(pieces, silent=("~",), reasoning=("plan",))
+        case_script = [[token] for token in case_recipe.ids]
+        for stream in (False, True):
+            with lifecycle.running_server(Runner(case_script), case_recipe) as (
+                _,
+                _,
+                _,
+                errors,
+                base,
+                _,
+            ):
+                body = {
+                    "model": "test",
+                    "input": "hi",
+                    "max_output_tokens": len(pieces),
+                    "stream": stream,
+                }
+                with request(base, "/v1/responses", body) as response:
+                    payload = response.read()
+                if stream:
+                    chunks = events(io.BytesIO(payload))
+                    added = [
+                        (chunk["output_index"], chunk["item"]["type"])
+                        for chunk in chunks
+                        if chunk["type"] == "response.output_item.added"
+                    ]
+                    assert added == list(enumerate(expected_stream_types))
+                    text_deltas = [
+                        chunk["delta"]
+                        for chunk in chunks
+                        if chunk["type"] == "response.output_text.delta"
+                    ]
+                    assert text_deltas == expected_deltas
+                else:
+                    result = json.loads(payload)
+                    assert [item["type"] for item in result["output"]] == [
+                        "reasoning",
+                        "message",
+                    ]
+                    assert result["output"][1]["content"][0]["text"] == (
+                        "".join(expected_deltas)
+                    )
+                assert errors == []
+
+    # Anthropic /v1/messages (streaming and non-streaming) emits no empty leading text block
+    # and no duplicate content_block_start at index 0.
+    for pieces, expected_stream_types, expected_deltas in (
+        (["~", "plan", "ok"], ["thinking", "text"], ["ok"]),
+        (["~", "plan"], ["thinking"], []),
+    ):
+        case_recipe = Recipe(pieces, silent=("~",), reasoning=("plan",))
+        case_script = [[token] for token in case_recipe.ids]
+        for stream in (False, True):
+            with lifecycle.running_server(Runner(case_script), case_recipe) as (
+                _,
+                _,
+                _,
+                errors,
+                base,
+                _,
+            ):
+                body = {
+                    "model": "test",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "max_tokens": len(pieces),
+                    "stream": stream,
+                }
+                with request(base, "/v1/messages", body) as response:
+                    payload = response.read()
+                if stream:
+                    chunks = events(io.BytesIO(payload))
+                    starts = [
+                        (chunk["index"], chunk["content_block"]["type"])
+                        for chunk in chunks
+                        if chunk["type"] == "content_block_start"
+                    ]
+                    assert starts == list(enumerate(expected_stream_types))
+                    text_deltas = [
+                        chunk["delta"]["text"]
+                        for chunk in chunks
+                        if chunk["type"] == "content_block_delta"
+                        and chunk["delta"]["type"] == "text_delta"
+                    ]
+                    assert text_deltas == expected_deltas
+                else:
+                    result = json.loads(payload)
+                    assert [block["type"] for block in result["content"]] == [
+                        "thinking",
+                        "text",
+                    ]
+                assert errors == []
