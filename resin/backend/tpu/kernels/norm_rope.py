@@ -788,34 +788,6 @@ def _process_and_store_qk_kv(
     )
 
 
-def _qk_norm_rope_pack_pallas_kernel(
-    q_ref,
-    k_ref,
-    v_ref,
-    cos_ref,
-    sin_ref,
-    q_norm_w_ref,
-    k_norm_w_ref,
-    perm_ref,
-    q_out_ref,
-    kv_out_ref,
-    **kwargs: Any,
-) -> None:
-    _process_and_store_qk_kv(
-        q_ref[...],
-        k_ref[...],
-        v_ref[...],
-        cos_ref[...],
-        sin_ref[...],
-        q_norm_w_ref,
-        k_norm_w_ref,
-        perm_ref[...],
-        q_out_ref,
-        kv_out_ref,
-        **kwargs,
-    )
-
-
 def _qkv_norm_rope_pack_pallas_kernel(
     qkv_ref,
     cos_ref,
@@ -1013,55 +985,6 @@ def _run_qk_pack_pallas(
         q_packed = q_packed[:, :orig_t]
         kv_merged = kv_merged[:orig_t]
     return q_packed, kv_merged
-
-
-def pallas_qk_norm_rope_pack(
-    q: jax.Array,
-    k: jax.Array,
-    v: jax.Array,
-    positions: jax.Array,
-    cos_sin_cache: tuple[jax.Array, jax.Array],
-    q_norm_w: jax.Array,
-    k_norm_w: jax.Array,
-    kv_dtype: Any,
-    *,
-    k_scale: float | None = None,
-    v_scale: float | None = None,
-    eps: float = 1e-6,
-    pack_mode: Literal["auto", "bitcast_u32", "reshape"] = "auto",
-    interpret: bool = False,
-) -> tuple[jax.Array, jax.Array]:
-    """Fused Pallas VMEM kernel for Q/K RMSNorm, 128-lane RoPE, KV quant, and RPA v3 packing."""
-    orig_t = q.shape[0]
-    q_2d = q.reshape(orig_t, -1)
-    k_2d = k.reshape(orig_t, -1)
-    v_2d = v.reshape(orig_t, -1)
-    if q_2d.dtype != jnp.bfloat16:
-        raise ValueError(
-            f"pallas_qk_norm_rope_pack expects bfloat16 Q, got {q_2d.dtype}"
-        )
-    if q_2d.shape[1] % 128 != 0 or k_2d.shape[1] % 128 != 0 or k_2d.shape != v_2d.shape:
-        raise ValueError(
-            f"Invalid Q/K/V shapes for head_dim=128: {q.shape=}, {k.shape=}, {v.shape=}"
-        )
-    return _run_qk_pack_pallas(
-        (q_2d, k_2d, v_2d),
-        orig_t=orig_t,
-        num_q_heads=q_2d.shape[1] // 128,
-        num_kv_heads=k_2d.shape[1] // 128,
-        positions=positions,
-        cos_sin_cache=cos_sin_cache,
-        q_norm_w=q_norm_w,
-        k_norm_w=k_norm_w,
-        kv_dtype=kv_dtype,
-        k_scale=k_scale,
-        v_scale=v_scale,
-        eps=eps,
-        pack_mode=pack_mode,
-        interpret=interpret,
-        kernel_fn=_qk_norm_rope_pack_pallas_kernel,
-        scope_prefix="qk_norm_rope_pack",
-    )
 
 
 def pallas_qkv_norm_rope_pack(
@@ -1830,7 +1753,6 @@ __all__ = [
     "fused_add_rms_norm",
     "fused_add_rms_norm_fp8_quant",
     "pallas_fp8_qkv_norm_rope_pack",
-    "pallas_qk_norm_rope_pack",
     "pallas_qkv_norm_rope_pack",
     "pallas_rms_norm_fp8_quant",
     "pallas_unpack_attn_fp8_quant",

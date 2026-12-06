@@ -930,17 +930,10 @@ class BatchedDecodeConfig(_BatchedRpaConfigMixin):
     """Static configuration for the triple-buffered batched decode RPA kernel."""
 
     bf16_qk_softmax: bool = True
-    bf16_online_scratch: bool = False
 
     @property
     def use_bf16_qk_softmax(self) -> bool:
         return self.bf16_qk_softmax and self.dtype_q == jnp.bfloat16
-
-    @property
-    def scratch_dtype(self) -> jnp.dtype:
-        if self.use_bf16_qk_softmax and self.bf16_online_scratch:
-            return jnp.bfloat16
-        return jnp.float32
 
     @property
     def max_steps_ub(self) -> int:
@@ -971,8 +964,6 @@ class BatchedDecodeConfig(_BatchedRpaConfigMixin):
         name = f"RPAd-snh-p{self.page_size}-b{self.batch_size}-q1-k{self.bkv_sz}"
         if not self.use_bf16_qk_softmax:
             name += "-f32p"
-        elif self.bf16_online_scratch:
-            name += "-bf16s"
         if self.sliding_window is not None:
             name += f"-sw{self.sliding_window}"
         return name

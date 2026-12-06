@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import functools
 import math
-import os
 from typing import Any, NamedTuple
 
 import jax
@@ -920,7 +919,6 @@ def _batched_decode_vmem_estimate_bytes(
     kv_dtype: Any,
     *,
     bf16_qk_softmax: bool = True,
-    bf16_online_scratch: bool = False,
 ) -> int:
     q_dt = jnp.dtype(q_dtype)
     kv_dt = jnp.dtype(kv_dtype)
@@ -937,7 +935,6 @@ def _batched_decode_vmem_estimate_bytes(
     kv_bytes = kv_dt.itemsize
     use_bf16_qkp = bf16_qk_softmax and q_dt == jnp.bfloat16
     qkp_bytes = 2 if use_bf16_qkp else 4
-    scratch_bytes_elem = 2 if (use_bf16_qkp and bf16_online_scratch) else 4
 
     bq_bo_buf_bytes = 5 * aligned_q_heads * aligned_hd * q_bytes
     bkv_buf_bytes = 3 * bkv_sz * aligned_kv_heads_x2 * aligned_hd * kv_bytes
@@ -946,9 +943,7 @@ def _batched_decode_vmem_estimate_bytes(
         2 * kv_tile_bytes + bkv_sz * aligned_q_heads * 4,
         kv_tile_bytes + 2 * bkv_sz * aligned_q_heads * qkp_bytes,
     )
-    scratch_bytes = (
-        2 * aligned_q_heads * 128 + aligned_q_heads * aligned_hd
-    ) * scratch_bytes_elem
+    scratch_bytes = (2 * aligned_q_heads * 128 + aligned_q_heads * aligned_hd) * 4
     return (
         batch_size * (bq_bo_buf_bytes + bkv_buf_bytes + compute_bytes) + scratch_bytes
     )
@@ -983,7 +978,6 @@ def _select_batched_decode_configs(
     v_scale: float | None = None,
     update_kv_cache: bool = True,
     bf16_qk_softmax: bool = True,
-    bf16_online_scratch: bool = False,
     tpu_version: int | None = None,
     vmem_limit_bytes: int | None = None,
     smem_capacity_bytes: int = _DEFAULT_SMEM_BYTES,
@@ -991,20 +985,6 @@ def _select_batched_decode_configs(
     disable_semaphore_checks: bool = True,
     interpret_mode: bool = False,
 ) -> tuple[BatchedDecodeConfig, ...]:
-    env_bsz = os.environ.get("RESIN_TPU_BATCHED_DECODE_BATCH_SIZE")
-    env_bkv = os.environ.get("RESIN_TPU_BATCHED_DECODE_BKV_SZ")
-    if bool(env_bsz) != bool(env_bkv):
-        raise ValueError(
-            "set both RESIN_TPU_BATCHED_DECODE_BATCH_SIZE and RESIN_TPU_BATCHED_DECODE_BKV_SZ"
-        )
-    has_env_override = bool(env_bsz and env_bkv)
-    bsz_ov = bkv_ov = 0
-    if has_env_override:
-        assert env_bsz is not None and env_bkv is not None
-        bsz_ov, bkv_ov = int(env_bsz), int(env_bkv)
-        if bsz_ov <= 0 or bkv_ov <= 0:
-            raise ValueError(f"invalid batched decode override: ({bsz_ov}, {bkv_ov})")
-
     if page_size <= 0 or pages_per_seq <= 0 or max_num_seqs <= 0:
         return ()
     if not allow_below_min_seqs and max_num_seqs < _BATCHED_DECODE_MIN_SEQS:
@@ -1025,14 +1005,14 @@ def _select_batched_decode_configs(
     kv_itemsize = jnp.dtype(kv_dtype).itemsize
     aligned_hd = align_to(head_dim, 128)
     select_budget = int(eff_vmem * _BATCHED_DECODE_SELECT_VMEM_FRACTION)
-    override_budget = int(eff_vmem * _BATCHED_DECODE_VMEM_FRACTION)
+    long_fp8_budget = int(eff_vmem * _BATCHED_DECODE_VMEM_FRACTION)
 
     def _make_cfg(
         batch_size: int, bkv_sz: int, *, allow_long_fp8_budget: bool
     ) -> BatchedDecodeConfig | None:
         if bkv_sz < min_unit or bkv_sz % min_unit != 0:
             return None
-        if not has_env_override and bkv_sz > max_useful_bkv:
+        if bkv_sz > max_useful_bkv:
             return None
         est_bytes = _batched_decode_vmem_estimate_bytes(
             actual_num_kv_heads,
@@ -1043,12 +1023,10 @@ def _select_batched_decode_configs(
             q_dtype,
             kv_dtype,
             bf16_qk_softmax=bf16_qk_softmax,
-            bf16_online_scratch=bf16_online_scratch,
         )
         cand_budget = (
-            override_budget
-            if has_env_override
-            or (
+            long_fp8_budget
+            if (
                 allow_long_fp8_budget
                 and (batch_size, bkv_sz) == (8, 1280)
                 and max_num_seqs >= 32
@@ -1089,7 +1067,6 @@ def _select_batched_decode_configs(
             v_scale=v_scale,
             update_kv_cache=update_kv_cache,
             bf16_qk_softmax=bf16_qk_softmax,
-            bf16_online_scratch=bf16_online_scratch,
             vmem_limit_bytes=scoped_vmem,
             smem_capacity_bytes=smem_capacity_bytes,
             disable_bounds_checks=disable_bounds_checks,
@@ -1102,16 +1079,6 @@ def _select_batched_decode_configs(
         ):
             return None
         return cfg
-
-    if has_env_override:
-        cfg_ov = _make_cfg(bsz_ov, bkv_ov, allow_long_fp8_budget=False)
-        if cfg_ov is None:
-            raise ValueError(
-                f"batched decode override ({bsz_ov}, {bkv_ov}) rejected for "
-                f"max_num_seqs={max_num_seqs}, min_unit={min_unit}, "
-                f"vmem_budget={override_budget}"
-            )
-        return (cfg_ov,)
 
     if max_num_seqs <= 16:
         for batch_size, bkv_sz in _BATCHED_DECODE_SMALL_BATCH_CANDIDATES:
@@ -1140,32 +1107,6 @@ def _select_batched_decode_configs(
         if cfg is not None:
             return (cfg,)
     return ()
-
-
-def _select_batched_decode_config(
-    q_dtype: Any,
-    kv_dtype: Any,
-    actual_num_q_heads: int,
-    actual_num_kv_heads: int,
-    head_dim: int,
-    page_size: int,
-    pages_per_seq: int,
-    max_num_seqs: int,
-    **kwargs: Any,
-) -> BatchedDecodeConfig | None:
-    cfgs = _select_batched_decode_configs(
-        q_dtype,
-        kv_dtype,
-        actual_num_q_heads,
-        actual_num_kv_heads,
-        head_dim,
-        page_size,
-        pages_per_seq,
-        max_num_seqs,
-        allow_below_min_seqs=True,
-        **kwargs,
-    )
-    return cfgs[0] if cfgs else None
 
 
 def _batched_decode_branch_idx(
@@ -1413,7 +1354,6 @@ def _get_batched_mixed_block_sizes(
         "use_batched_decode",
         "use_batched_mixed",
         "bf16_qk_softmax",
-        "bf16_online_scratch",
         "disable_bounds_checks",
         "disable_semaphore_checks",
         "interpret",
@@ -1448,7 +1388,6 @@ def ragged_paged_attention(
     use_batched_decode: bool | None = None,
     use_batched_mixed: bool | None = None,
     bf16_qk_softmax: bool = True,
-    bf16_online_scratch: bool = False,
     disable_bounds_checks: bool = True,
     disable_semaphore_checks: bool = True,
     interpret: bool = False,
@@ -1461,8 +1400,7 @@ def ragged_paged_attention(
     QK/softmax probabilities and single-pass PV in both batched decode
     (``RPAd``) and batched mixed/prefill (``RPAm``): batched ``RPAm`` also uses
     ``bfloat16`` ``(m, l, acc)`` scratch, whereas batched ``RPAd`` keeps
-    ``float32`` cross-block ``(m, l, acc)`` scratch unless
-    ``bf16_online_scratch=True``. Both flags are ignored on non-``bfloat16``
+    ``float32`` cross-block ``(m, l, acc)`` scratch. Ignored on non-``bfloat16``
     queries, stock ``RPAd``/``RPAm``, and CPU fallback. Outputs match
     ``queries.dtype``.
     """
@@ -1753,7 +1691,6 @@ def ragged_paged_attention(
             v_scale=v_scale,
             update_kv_cache=update_kv_cache,
             bf16_qk_softmax=bf16_qk_softmax,
-            bf16_online_scratch=bf16_online_scratch,
             smem_capacity_bytes=smem_bytes,
             disable_bounds_checks=disable_bounds_checks,
             disable_semaphore_checks=disable_semaphore_checks,

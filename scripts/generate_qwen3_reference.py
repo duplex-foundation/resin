@@ -114,8 +114,11 @@ def _ids(value: Any) -> list[int]:
 
 
 def _wikitext_ids(tokenizer) -> list[int]:
-    import pyarrow.parquet as pq  # ty: ignore[unresolved-import]
+    import importlib
+
     from huggingface_hub import hf_hub_download
+
+    pq: Any = importlib.import_module("pyarrow.parquet")
 
     path = hf_hub_download(
         "Salesforce/wikitext",

@@ -18,7 +18,6 @@ gathering 1-byte FP8 normalized activations via ``all_gather``.
 
 from __future__ import annotations
 
-import os
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, NamedTuple
@@ -70,13 +69,6 @@ TOKENS_SHARDED = P(TP_AXIS, None)
 _PREFILL_MATMUL_MIN_TOKENS = 512
 _DECODE_PALLAS_MAX_TOKENS = 320
 _ASYNC_AR_MIN_HIDDEN_SIZE = 256
-
-
-def _env_bool(name: str, default: bool) -> bool:
-    raw = os.environ.get(name)
-    if raw is None:
-        return default
-    return raw.strip().lower() not in ("0", "false", "no", "off", "")
 
 
 DecodeMatmulMode = Literal[
@@ -147,9 +139,6 @@ class Qwen3Model:
     decode_matmul_mode: DecodeMatmulMode = "auto"
     decode_async_all_reduce: bool = True
     fuse_unpack_attn_quant: bool = True
-    prefill_sp_async_rs: bool = field(
-        default_factory=lambda: _env_bool("RESIN_TPU_PREFILL_SP_ASYNC_RS", True)
-    )
     sequence_parallel_min_tokens: int = _PREFILL_MATMUL_MIN_TOKENS
     _force_fused_qkv_pack_interpret: bool = field(default=False, repr=False)
     _force_decode_pallas_interpret: bool = field(default=False, repr=False)
@@ -427,10 +416,9 @@ class Qwen3Model:
         layers = params.layers
         backend = self._resolve_prefill_matmul_backend(tokens)
         pallas_interp = self._force_fused_qkv_pack_interpret
-        # Require 128-lane local contracting widths and a shard_map-backed matmul backend.
+        # Require 128-lane local contracting widths.
         per_die_scale = (
             not self.sync_tp_scale
-            and backend != "gspmd_xla"
             and (q_width // tp) >= 128
             and (config.intermediate_size // tp) >= 128
         )
@@ -444,8 +432,7 @@ class Qwen3Model:
             and (q_width // tp) % 128 == 0
         )
         use_sp_async_rs = (
-            self.prefill_sp_async_rs
-            and not sp_sync_tp_scale
+            not sp_sync_tp_scale
             and use_fused_unpack
             and backend != "xla"
             and can_use_sp_async_rs(tokens, tp=tp, interpret=pallas_interp)

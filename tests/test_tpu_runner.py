@@ -16,7 +16,13 @@ import jax.numpy as jnp  # noqa: E402
 from jax.sharding import NamedSharding  # noqa: E402
 from jax.sharding import PartitionSpec as P  # noqa: E402
 
-from resin import CacheRetention, Engine, Media, SamplingParams, SchedulerConfig  # noqa: E402
+from resin import (  # noqa: E402
+    CacheRetention,
+    Engine,
+    Media,
+    SamplingParams,
+    SchedulerConfig,
+)
 from resin.backend.tpu import runner as runner_module  # noqa: E402
 from resin.backend.tpu.arena import KvCacheSpec  # noqa: E402
 from resin.backend.tpu.attention import paged_attention, quantize_kv  # noqa: E402
