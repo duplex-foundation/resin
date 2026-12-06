@@ -1,11 +1,12 @@
 #!/bin/bash
-# Serve a registered TPU preset under the chip-0 queue.
+# Serve a registered TPU preset, optionally under a host queue wrapper.
 #
-# Set RESIN_TPU_QUEUE to tpu-queue.sh. This wrapper does not take the lock
-# itself. The queue sources tpu-env.sh, logs the command, and holds chip 0
-# until the server exits.
+# Uses RESIN_TPU_PYTHON if set, then $VIRTUAL_ENV/bin/python, then python from
+# PATH. Set RESIN_TPU_QUEUE to an executable queue wrapper to serialize access
+# on shared TPU hosts.
 #
-#   RESIN_TPU_QUEUE=/path/to/tpu-queue.sh scripts/tpu_serve.sh \
+#   scripts/tpu_serve.sh --model qwen3-32b --checkpoint PATH --workload 1k/8k
+#   RESIN_TPU_QUEUE=/path/to/queue.sh scripts/tpu_serve.sh \
 #       --model qwen3-32b --checkpoint PATH --workload 1k/8k
 
 if [ "${BASH_SOURCE[0]}" != "$0" ]; then
@@ -16,10 +17,21 @@ fi
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
-queue=${RESIN_TPU_QUEUE:-}
-if [ -z "$queue" ] || [ ! -x "$queue" ]; then
-  echo "tpu_serve.sh: set RESIN_TPU_QUEUE to the executable tpu-queue.sh" >&2
-  exit 1
+if [ -n "${RESIN_TPU_PYTHON:-}" ]; then
+  python=$RESIN_TPU_PYTHON
+elif [ -n "${VIRTUAL_ENV:-}" ] && [ -x "$VIRTUAL_ENV/bin/python" ]; then
+  python="$VIRTUAL_ENV/bin/python"
+else
+  python=python
 fi
 
-exec "$queue" env RESIN_TPU_QUEUED=1 /opt/pearl/tpu/bin/python "$here/tpu_serve.py" "$@"
+queue=${RESIN_TPU_QUEUE:-}
+if [ -n "$queue" ]; then
+  if [ ! -x "$queue" ]; then
+    echo "tpu_serve.sh: RESIN_TPU_QUEUE is not executable: $queue" >&2
+    exit 1
+  fi
+  exec "$queue" "$python" "$here/tpu_serve.py" "$@"
+fi
+
+exec "$python" "$here/tpu_serve.py" "$@"

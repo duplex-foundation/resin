@@ -33,7 +33,6 @@ from deploy.models import (
     create_runner,
     export_tpu_compile_cache_env,
     get_model,
-    require_tpu_chip,
     validate_gpu,
 )
 from resin import Engine, Parallelism, SchedulerConfig
@@ -319,7 +318,6 @@ def _rank(
     apple = _apple_silicon(spec)
     kind = spec.backend
     if kind == "tpu":
-        require_tpu_chip(queued=True)
         export_tpu_compile_cache_env()
         import jax
 
@@ -907,10 +905,7 @@ def argument_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--workload",
         choices=tuple(TPU_WORKLOADS),
-        help=(
-            "TPU server shape, required for TPU presets. On the TPU host, run "
-            "under tpu-queue.sh with RESIN_TPU_QUEUED=1"
-        ),
+        help="TPU server shape, required for TPU presets",
     )
     parser.add_argument(
         "--prompt-source",
