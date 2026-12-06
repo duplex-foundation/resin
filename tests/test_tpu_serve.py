@@ -1,4 +1,4 @@
-"""The TPU serve wrapper takes the chip queue and the server uses the registry."""
+"""The TPU serve wrapper forwards to Python or a queue and the server uses the registry."""
 
 from __future__ import annotations
 
@@ -17,14 +17,17 @@ from deploy.models import COMPILE_CACHE_ENV  # noqa: E402
 from scripts import tpu_serve  # noqa: E402
 
 
-def test_wrapper_execs_the_chip_queue(tmp_path):
+def test_wrapper_execs_through_optional_queue(tmp_path):
     recorded = tmp_path / "argv"
-    queue = tmp_path / "tpu-queue.sh"
+    queue = tmp_path / "queue.sh"
     queue.write_text(
         '#!/bin/bash\nprintf \'%s\\n\' "$@" > "$RESIN_TPU_ARGV"\n',
         encoding="utf-8",
     )
     queue.chmod(0o755)
+    fake_python = tmp_path / "python"
+    fake_python.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+    fake_python.chmod(0o755)
     script = Path(tpu_serve.__file__).with_name("tpu_serve.sh")
     done = subprocess.run(
         [str(script), "--model", "qwen3-32b", "--workload", "8k/1k"],
@@ -32,6 +35,7 @@ def test_wrapper_execs_the_chip_queue(tmp_path):
         env={
             **os.environ,
             "RESIN_TPU_QUEUE": str(queue),
+            "RESIN_TPU_PYTHON": str(fake_python),
             "RESIN_TPU_ARGV": str(recorded),
         },
         capture_output=True,
@@ -39,19 +43,66 @@ def test_wrapper_execs_the_chip_queue(tmp_path):
     )
     assert done.returncode == 0, done.stderr
     lines = recorded.read_text(encoding="utf-8").splitlines()
-    assert lines[:3] == ["env", "RESIN_TPU_QUEUED=1", "/opt/pearl/tpu/bin/python"]
-    assert lines[3].endswith("tpu_serve.py")
-    assert lines[4:] == ["--model", "qwen3-32b", "--workload", "8k/1k"]
+    assert lines[0] == str(fake_python)
+    assert lines[1].endswith("tpu_serve.py")
+    assert lines[2:] == ["--model", "qwen3-32b", "--workload", "8k/1k"]
 
 
-def test_wrapper_requires_the_queue_path():
+def test_wrapper_uses_venv_python_directly_without_queue(tmp_path):
+    recorded = tmp_path / "argv"
+    venv = tmp_path / "venv"
+    venv_bin = venv / "bin"
+    venv_bin.mkdir(parents=True)
+    fake_python = venv_bin / "python"
+    fake_python.write_text(
+        '#!/bin/bash\nprintf \'%s\\n\' "$0" "$@" > "$RESIN_TPU_ARGV"\n',
+        encoding="utf-8",
+    )
+    fake_python.chmod(0o755)
     script = Path(tpu_serve.__file__).with_name("tpu_serve.sh")
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in {"RESIN_TPU_QUEUE", "RESIN_TPU_PYTHON"}
+    }
+    env["VIRTUAL_ENV"] = str(venv)
+    env["RESIN_TPU_ARGV"] = str(recorded)
+    done = subprocess.run(
+        [str(script), "--model", "qwen3-32b", "--workload", "8k/1k"],
+        check=False,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert done.returncode == 0, done.stderr
+    lines = recorded.read_text(encoding="utf-8").splitlines()
+    assert lines[0] == str(fake_python)
+    assert lines[1].endswith("tpu_serve.py")
+    assert lines[2:] == ["--model", "qwen3-32b", "--workload", "8k/1k"]
+
+    path_env = {key: value for key, value in env.items() if key != "VIRTUAL_ENV"}
+    path_env["PATH"] = f"{venv_bin}:{os.environ.get('PATH', '')}"
+    done = subprocess.run(
+        [str(script), "--model", "qwen3-32b", "--workload", "1k/1k"],
+        check=False,
+        env=path_env,
+        capture_output=True,
+        text=True,
+    )
+    assert done.returncode == 0, done.stderr
+    lines = recorded.read_text(encoding="utf-8").splitlines()
+    assert lines[0] == str(fake_python)
+    assert lines[1].endswith("tpu_serve.py")
+    assert lines[2:] == ["--model", "qwen3-32b", "--workload", "1k/1k"]
+
+
+def test_wrapper_rejects_non_executable_queue(tmp_path):
+    script = Path(tpu_serve.__file__).with_name("tpu_serve.sh")
+    missing = tmp_path / "missing-queue.sh"
     done = subprocess.run(
         [str(script), "--help"],
         check=False,
-        env={
-            key: value for key, value in os.environ.items() if key != "RESIN_TPU_QUEUE"
-        },
+        env={**os.environ, "RESIN_TPU_QUEUE": str(missing)},
         capture_output=True,
         text=True,
     )

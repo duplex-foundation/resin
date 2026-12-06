@@ -21,14 +21,12 @@ from deploy.models import (  # noqa: E402
     create_runner,
     export_tpu_compile_cache_env,
     get_model,
-    require_tpu_chip,
 )
 
-QWEN3_TOKENIZER_DIR = Path(
-    os.environ.get(
-        "RESIN_QWEN3_TOKENIZER_DIR", "/home/raskin/vllm-repro/models/Qwen3-32B"
-    )
-).expanduser()
+_QWEN3_TOKENIZER_ENV = os.environ.get("RESIN_QWEN3_TOKENIZER_DIR")
+QWEN3_TOKENIZER_DIR = (
+    Path(_QWEN3_TOKENIZER_ENV).expanduser() if _QWEN3_TOKENIZER_ENV else None
+)
 
 _QWEN3_CHAT_TURNS = {
     "system-user": (
@@ -69,38 +67,6 @@ def test_workloads_are_the_published_server_shapes():
     assert spec.prefill_chunk_size == 4096
     assert spec.gpu_memory_utilization == 0.98
     assert spec.text_only is True
-
-
-def test_unpinned_tpu_host_refuses_before_jax_starts(monkeypatch):
-    monkeypatch.delenv("JAX_PLATFORMS", raising=False)
-    monkeypatch.delenv("TPU_VISIBLE_CHIPS", raising=False)
-    monkeypatch.delenv("TPU_CHIPS_PER_HOST_BOUNDS", raising=False)
-    monkeypatch.setattr("socket.gethostname", lambda: "dev-tpu-tpu7x8b-0")
-    with pytest.raises(RuntimeError, match="chip 0"):
-        require_tpu_chip()
-
-
-def test_pinned_chip_still_needs_the_queue(monkeypatch):
-    monkeypatch.delenv("JAX_PLATFORMS", raising=False)
-    monkeypatch.setenv("TPU_VISIBLE_CHIPS", "0")
-    monkeypatch.setenv("TPU_CHIPS_PER_HOST_BOUNDS", "1,1,1")
-    monkeypatch.delenv("TPU_HOST_BOUNDS", raising=False)
-    monkeypatch.delenv("TPU_WORKER_ID", raising=False)
-    monkeypatch.delenv("RESIN_TPU_QUEUED", raising=False)
-    monkeypatch.setattr("socket.gethostname", lambda: "dev-tpu-tpu7x8b-0")
-    with pytest.raises(RuntimeError, match="chip 0"):
-        require_tpu_chip()
-    monkeypatch.setenv("TPU_HOST_BOUNDS", "1,1,1")
-    monkeypatch.setenv("TPU_WORKER_ID", "0")
-    require_tpu_chip()
-    with pytest.raises(RuntimeError, match="chip queue"):
-        require_tpu_chip(queued=True)
-
-
-def test_cpu_platform_skips_the_chip_pin(monkeypatch):
-    monkeypatch.setenv("JAX_PLATFORMS", "cpu")
-    monkeypatch.setattr("socket.gethostname", lambda: "dev-tpu-tpu7x8b-0")
-    require_tpu_chip(queued=True)
 
 
 def test_tpu_factory_uses_the_workload_shape(monkeypatch, tmp_path):
@@ -231,7 +197,8 @@ def test_qwen3_recipe_uses_the_checkpoint_template(tmp_path):
 
 
 @pytest.mark.skipif(
-    not (QWEN3_TOKENIZER_DIR / "tokenizer.json").is_file(),
+    QWEN3_TOKENIZER_DIR is None
+    or not (QWEN3_TOKENIZER_DIR / "tokenizer.json").is_file(),
     reason="Qwen3-32B tokenizer is not at RESIN_QWEN3_TOKENIZER_DIR",
 )
 @pytest.mark.parametrize("name", _QWEN3_CHAT_TURNS)
@@ -240,6 +207,8 @@ def test_qwen3_chat_recipe_matches_the_checkpoint_template(name, thinking):
     from transformers import AutoTokenizer
 
     from resin.recipe import Message, RenderOptions, Role, Text
+
+    assert QWEN3_TOKENIZER_DIR is not None
 
     roles = {
         "system": Role.SYSTEM,
@@ -287,7 +256,6 @@ def test_bench_exports_the_compile_cache_before_importing_jax(monkeypatch):
     def stop():
         raise Stop
 
-    monkeypatch.setattr(bench, "require_tpu_chip", lambda **kwargs: None)
     monkeypatch.setattr(bench, "export_tpu_compile_cache_env", stop)
     with pytest.raises(Stop):
         bench._rank(0, 0, None, "qwen3-32b", None, [], None, {})

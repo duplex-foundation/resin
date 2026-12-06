@@ -1,13 +1,13 @@
 """Serve a registered TPU preset through Resin's HTTP server.
 
-Run it under the chip queue, which sources ``tpu-env.sh`` and holds chip 0:
-
-    RESIN_TPU_QUEUE=/path/to/tpu-queue.sh scripts/tpu_serve.sh \\
+    python scripts/tpu_serve.py \\
         --model qwen3-32b --checkpoint PATH --workload 1k/8k
 
-Prefix caching stays on. Pass ``--no-prefix-cache`` for the InferenceX runs,
-which disable it. A step that compiles after warmup fails the run. The same
-count is ``resin:compilations_total`` on ``/metrics``; pass it to
+On a shared TPU host with a queue wrapper, set ``RESIN_TPU_QUEUE`` and run
+``scripts/tpu_serve.sh`` instead. Prefix caching stays on. Pass
+``--no-prefix-cache`` for the InferenceX runs, which disable it. A step that
+compiles after warmup fails the run. The same count is
+``resin:compilations_total`` on ``/metrics``; pass it to
 ``check_server.py --compilation-metric``.
 """
 
@@ -27,7 +27,6 @@ from deploy.models import (
     create_runner,
     export_tpu_compile_cache_env,
     get_model,
-    require_tpu_chip,
 )
 
 
@@ -54,7 +53,6 @@ def main(argv=None) -> None:
         help="tokens per prefill step; defaults to the preset's",
     )
     args = parser.parse_args(argv)
-    require_tpu_chip(queued=True)
     export_tpu_compile_cache_env()
 
     from resin import Engine, SchedulerConfig

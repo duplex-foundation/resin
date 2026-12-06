@@ -127,10 +127,11 @@ python scripts/tpu_serve.py \
 ```
 
 On a shared TPU host with a chip queue, run through `scripts/tpu_serve.sh` with
-`RESIN_TPU_QUEUE` set to your queue script instead:
+`RESIN_TPU_QUEUE` set to your executable queue wrapper (and optionally
+`RESIN_TPU_PYTHON` to override the Python interpreter):
 
 ```bash
-RESIN_TPU_QUEUE=/path/to/tpu-queue.sh scripts/tpu_serve.sh \
+RESIN_TPU_QUEUE=/path/to/queue.sh scripts/tpu_serve.sh \
   --model qwen3-32b --checkpoint CHECKPOINT_DIR \
   --workload 1k/8k --no-prefix-cache
 ```

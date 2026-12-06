@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import json
 import os
-import socket
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -45,8 +44,8 @@ class ModelSpec:
     checkpoint: Checkpoint
     gpu: str
     # "cuda" presets run on Modal or local NVIDIA GPUs. "mlx" presets run
-    # locally on Apple Silicon. "tpu" presets run on chip 0 of
-    # dev-tpu-tpu7x8b-0, from an explicit checkpoint directory.
+    # locally on Apple Silicon. "tpu" presets run locally on a TPU host from
+    # an explicit checkpoint directory.
     backend: str = "cuda"
     model_mount: str | None = None
     model_volume: str | None = None
@@ -508,10 +507,6 @@ MODEL_SPECS.update(
 )
 
 
-# Our claimed slot. tpu-env.sh refuses every other host.
-TPU_HOST = "dev-tpu-tpu7x8b-0"
-
-
 @dataclass(frozen=True, slots=True)
 class TpuWorkload:
     """One InferenceX server shape for the Qwen3-32B TPU preset.
@@ -539,7 +534,7 @@ class TpuWorkload:
 
 
 # 1k/1k uses the short server. 1k/8k and 8k/1k share the 9216-token server
-# and Google's compilation sizes. See the showcase plan.
+# and Google's compilation sizes.
 TPU_WORKLOADS = {
     "1k/1k": TpuWorkload(1024, 1024, 2048, (320,)),
     "1k/8k": TpuWorkload(1024, 8192, 9216, (96, 160, 192, 224, 288, 320)),
@@ -565,41 +560,6 @@ def export_tpu_compile_cache_env() -> None:
     os.environ.setdefault("JAX_COMPILATION_CACHE_DIR", TPU_COMPILE_CACHE_DIR)
     os.environ.setdefault("JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS", "0")
     os.environ.setdefault("JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES", "-1")
-
-
-def require_tpu_chip(*, queued: bool = False) -> None:
-    """Refuse to start JAX on this host unless the process is pinned to chip 0.
-
-    Importing JAX on the TPU host initializes every visible chip, so this
-    checks the environment before any JAX import. ``JAX_PLATFORMS=cpu`` is
-    the off-chip path and skips the check. The pin is the one ``tpu-env.sh``
-    exports, including the host bounds that keep JAX off the other host.
-    ``queued`` also requires ``RESIN_TPU_QUEUED=1``, which
-    ``scripts/tpu_serve.sh`` sets under the chip queue. The queue itself
-    clears its lock flag before the child starts, so the child cannot see it.
-    """
-
-    if os.environ.get("JAX_PLATFORMS") == "cpu":
-        return
-    host = socket.gethostname().split(".", 1)[0]
-    if host != TPU_HOST:
-        return
-    pinned = (
-        os.environ.get("TPU_VISIBLE_CHIPS") == "0"
-        and os.environ.get("TPU_CHIPS_PER_HOST_BOUNDS") == "1,1,1"
-        and os.environ.get("TPU_HOST_BOUNDS") == "1,1,1"
-        and os.environ.get("TPU_WORKER_ID") == "0"
-    )
-    if not pinned:
-        raise RuntimeError(
-            "On dev-tpu-tpu7x8b-0, source tpu-env.sh before a TPU preset. "
-            "That pins the process to chip 0."
-        )
-    if queued and os.environ.get("RESIN_TPU_QUEUED") != "1":
-        raise RuntimeError(
-            "On dev-tpu-tpu7x8b-0, run the TPU preset under the chip queue "
-            "(scripts/tpu_serve.sh, or tpu-queue.sh with RESIN_TPU_QUEUED=1)."
-        )
 
 
 def get_model(model: str | ModelSpec) -> ModelSpec:
@@ -838,7 +798,6 @@ def _create_tpu_runner(
     Qwen3 lives at ``resin_models_tpu.qwen3``.
     """
 
-    require_tpu_chip(queued=True)
     if workload not in TPU_WORKLOADS:
         raise ValueError("a TPU preset requires workload " + ", ".join(TPU_WORKLOADS))
     selected = TPU_WORKLOADS[workload]
