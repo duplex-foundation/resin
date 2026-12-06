@@ -369,21 +369,19 @@ def test_malformed_immediate_continuation_keeps_output_storage(monkeypatch):
     runner.shutdown()
 
 
-def test_a_short_budget_overlaps_and_discards_the_finished_successor():
+def test_short_budgets_use_synchronous_reference():
     runner = AsyncRunner()
     engine = Engine(runner)
     request = engine.submit([1], sampling_params=SamplingParams(max_output_tokens=4))
-    while engine.has_work():
-        engine.step()
-    assert request.take_result() == [2, 3, 4, 5]
-    assert engine.overlap_stats[1] > 0
-    assert runner.released == [request.id]
-    assert engine.cache_free_parent_count == 16
+    engine.step()
+    assert engine.step()
+    assert not runner.pending and not engine.overlap_pending
     engine.close()
+    assert request.done
     runner.shutdown()
 
 
-def test_overlap_runs_at_most_one_discarded_row_per_request():
+def test_overlap_runs_no_discarded_rows_at_the_output_limit():
     class TwoTokenRunner(AsyncRunner):
         def forward(self, plan):
             self.plans.append(plan)
@@ -418,9 +416,9 @@ def test_overlap_runs_at_most_one_discarded_row_per_request():
         synchronous, sync_rows = run(False, limits)
         overlapped, overlap_rows = run(True, limits)
         assert overlapped == synchronous
-        # A request that finishes by length leaves its already enqueued
-        # successor step behind; that step counts one row for the request.
-        assert 0 <= overlap_rows - sync_rows <= len(limits)
+        # Overlap drains once remaining <= max_accepted_per_step, so length
+        # completion never runs a discarded successor row.
+        assert overlap_rows == sync_rows
 
 
 @pytest.mark.parametrize("stop", [3, 4])

@@ -68,11 +68,11 @@ def decode_output_budget(
 ) -> int:
     """Reserve output tokens without making a trace drain the decode pipeline.
 
-    A continuation lease stops at the request's output limit, so the last traced
-    completion needs two more maximum-size steps of output behind it to keep
-    overlapping. Traces reserve that *after* their last completion, in addition to
-    the worst-case accepted output count. A request that does finish leaves one
-    discarded successor step pending; ``run_sweep`` drains it. Before constructing
+    The Engine retains a continuation only while more than one maximum-size
+    output step remains, and a continuation lease stops at the request's output
+    limit. Traces reserve two maximum-size steps *after* their last completion,
+    in addition to the worst-case accepted output count, so the pending step
+    behind the last trace still has continuation headroom. Before constructing
     a runner, the default is the draft count plus one; callers with a runner use
     its declared output bound. Physical cache writes do not consume output budget.
     Untraced requests keep their existing budget.
@@ -889,10 +889,6 @@ def run_sweep(
                 for lease in leases:
                     if not lease.done:
                         engine.cancel(lease)
-                # A request that finished at its output limit leaves the
-                # discarded successor step pending.
-                while local.has_work():
-                    engine.step()
                 local.clear_prefix_cache()
         if retain_outputs:
             records[-1]["local_output_token_ids"] = [

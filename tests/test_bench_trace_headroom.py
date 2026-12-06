@@ -204,13 +204,13 @@ def test_plain_trace_callback_defaults_to_three_overlap_completions():
 
 def test_budget_without_the_reservation_ends_the_chain_at_the_last_trace(monkeypatch):
     # Independent negative control: the traced completions alone need 19 tokens.
-    # The Engine still overlaps all three, but the final one has no continuation
-    # behind it.
+    # The final traced step has only 1 token remaining, so it drains without
+    # enqueuing a discarded successor.
     monkeypatch.setattr("resin.bench.decode_output_budget", lambda **kwargs: 19)
     raw, record, traced = exercise(drafts=0, extra_write_row=0, warmup=3, passes=3)
     assert record["overlap_counts"] == {"enqueues": 12, "continuations": 12}
-    assert [row["delta"] for row in traced] == [(1, 1)] * 3
-    assert [row["ready"] for row in traced] == [True, True, False]
+    assert [row["delta"] for row in traced] == [(1, 1), (1, 1), (0, 0)]
+    assert [row["ready"] for row in traced] == [True, False, True]
     assert raw.synchronous_decodes == 0
 
 
