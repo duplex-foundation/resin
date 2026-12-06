@@ -439,6 +439,10 @@ impl<P> Request<P> {
         self.max_output_tokens > 0 && self.generated.is_empty()
     }
 
+    fn remaining_output_tokens(&self) -> usize {
+        self.max_output_tokens.saturating_sub(self.generated.len())
+    }
+
     /// Check the frozen row both before execution and before committing progress.
     fn validate_step(&self, scheduled: SequenceStep) -> Result<u32> {
         if scheduled.phase != self.phase() || scheduled.token_start() != self.logical_context()? {
@@ -1226,8 +1230,9 @@ impl<P: Clone> EngineCore<P> {
             );
         let context_limit = u64::from(self.context_length.get());
         for row in &batch.rows {
+            let remaining = row.request.remaining_output_tokens() as u64;
             let write_end = u64::from(row.scheduled.token_start()) + two_step_writes;
-            if row.terminal || write_end > context_limit {
+            if row.terminal || remaining <= maximum || write_end > context_limit {
                 return false;
             }
         }
@@ -1506,7 +1511,10 @@ impl<P: Clone> EngineCore<P> {
                     && scheduled_rows
                         .iter()
                         .zip(&selected_requests)
-                        .all(|(row, _)| row.phase == Phase::Decode);
+                        .all(|(row, request)| {
+                            row.phase == Phase::Decode
+                                && request.remaining_output_tokens() as u64 > maximum
+                        });
                 let narrow = self.runner_config.decode_write_lookahead();
                 let (lookahead, bounded_lookahead) = if reserve_continuation {
                     let layout = self.runner_config.cache_layout.as_ref().unwrap();
@@ -1528,15 +1536,12 @@ impl<P: Clone> EngineCore<P> {
                         }
                     }
                     for (row, request) in scheduled_rows.iter().zip(&selected_requests) {
-                        let remaining = request
-                            .max_output_tokens
-                            .saturating_sub(request.generated.len())
-                            as u64;
+                        let remaining = request.remaining_output_tokens() as u64;
                         cap = cap
                             .min(u64::from(
                                 self.context_length.get().saturating_sub(row.token_start()),
                             ))
-                            .min(remaining.saturating_sub(1) + maximum + writes);
+                            .min(remaining - 1 + writes);
                         for group in layout.groups() {
                             if let Some(limit) = group.max_write_tokens() {
                                 let start = u64::from(row.token_start());
@@ -1887,9 +1892,7 @@ impl<P: Clone> EngineCore<P> {
                 committed_token_ids.push(token_ids);
                 continue;
             }
-            let remaining = request
-                .max_output_tokens
-                .saturating_sub(request.generated.len());
+            let remaining = request.remaining_output_tokens();
             let mut committed = 0;
             let mut finished = false;
             for (token_index, &token_id) in token_ids.iter().take(remaining).enumerate() {

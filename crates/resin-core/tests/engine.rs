@@ -1068,38 +1068,39 @@ fn decode_continuation_transfers_writer_lease_and_commits_exact_feedback_depth()
 
 #[test]
 fn unsafe_decode_boundaries_fall_back_before_enqueuing_a_continuation() {
-    let prompt = vec![1; 124];
-    let mut engine = EngineCore::new(
-        RunnerConfig {
-            cache_layout: Some(
-                KvLayout::new(
-                    8,
-                    vec![KvGroupLayout::new(128, 1, KvRetention::FullContext).unwrap()],
-                )
-                .unwrap(),
-            ),
-            max_accepted_per_step: 4,
-            ..Default::default()
-        },
-        4,
-        512,
-        SchedulerConfig::default(),
-        false,
-    )
-    .unwrap();
-    let mut model = Model::default();
-    engine.submit(input(prompt, 40)).unwrap();
-    engine.step(&mut model).unwrap();
-    let plan = engine.prepare_step(&mut model, None).unwrap().unwrap();
-    assert!(!engine.retain_continuation(&plan));
-    assert!(engine.continuation_plan().unwrap().is_none());
-    let output = model.forward(plan);
-    let output = output
-        .as_ref()
-        .map(OwnedTokenRows::view)
-        .map_err(Clone::clone);
-    engine.complete_step_with(&mut model, output, Ok).unwrap();
-    engine.close(&mut model).unwrap();
+    for (prompt, limit) in [(vec![1; 124], 40), (vec![1], 4)] {
+        let mut engine = EngineCore::new(
+            RunnerConfig {
+                cache_layout: Some(
+                    KvLayout::new(
+                        8,
+                        vec![KvGroupLayout::new(128, 1, KvRetention::FullContext).unwrap()],
+                    )
+                    .unwrap(),
+                ),
+                max_accepted_per_step: 4,
+                ..Default::default()
+            },
+            4,
+            512,
+            SchedulerConfig::default(),
+            false,
+        )
+        .unwrap();
+        let mut model = Model::default();
+        engine.submit(input(prompt, limit)).unwrap();
+        engine.step(&mut model).unwrap();
+        let plan = engine.prepare_step(&mut model, None).unwrap().unwrap();
+        assert!(!engine.retain_continuation(&plan));
+        assert!(engine.continuation_plan().unwrap().is_none());
+        let output = model.forward(plan);
+        let output = output
+            .as_ref()
+            .map(OwnedTokenRows::view)
+            .map_err(Clone::clone);
+        engine.complete_step_with(&mut model, output, Ok).unwrap();
+        engine.close(&mut model).unwrap();
+    }
 }
 
 fn cross_page_engine(prefix_cache: bool) -> EngineCore<&'static str> {
@@ -2130,7 +2131,7 @@ fn an_early_drain_keeps_the_wide_lease_and_its_owned_pages() {
     engine.close(&mut model).unwrap();
     assert_eq!(
         request.take_result().unwrap(),
-        (2..=10).collect::<Vec<u32>>()
+        (2..=9).collect::<Vec<u32>>()
     );
     assert_eq!(engine.cache_free_parent_count(), Some(40));
 }
@@ -2232,57 +2233,6 @@ fn stopped_continuation_publishes_result_but_keeps_pages_until_successor_finishe
 }
 
 #[test]
-fn a_length_limit_reached_in_a_continuation_discards_the_successor_and_keeps_pages() {
-    for limit in [2, 3, 4] {
-        let mut engine = stop_overlap_engine();
-        let mut model = Model::default();
-        let request = engine.submit(input(vec![1], limit)).unwrap();
-        engine.step(&mut model).unwrap();
-        let plan = engine.prepare_step(&mut model, None).unwrap().unwrap();
-        assert!(engine.retain_continuation(&plan), "limit {limit}");
-        engine.continuation_plan().unwrap().unwrap();
-        let leased = engine.cache_free_parent_count();
-
-        let events = engine
-            .complete_continuing_step_with(&mut model, TokenRows::new(&[3, 4, 5], &[0, 3]), Ok)
-            .unwrap();
-        let last = limit as u32 + 1;
-        assert_eq!(
-            events
-                .iter()
-                .map(|event| event.token_id)
-                .collect::<Vec<_>>(),
-            (3..=last).collect::<Vec<_>>()
-        );
-        assert_eq!(
-            events.last().unwrap().finish_reason,
-            Some(resin_core::engine::CompletionReason::Length)
-        );
-        assert!(request.done());
-        assert_eq!(
-            request.take_result().unwrap(),
-            (2..=last).collect::<Vec<_>>()
-        );
-        assert!(engine.has_in_flight_step());
-        assert!(engine.continuation_plan().unwrap().is_none());
-        assert_eq!(engine.cache_free_parent_count(), leased);
-        assert!(model.released.is_empty());
-
-        let discarded = engine
-            .complete_step_with(
-                &mut model,
-                TokenRows::new(&[100, 101, 102, 103], &[0, 4]),
-                Ok,
-            )
-            .unwrap();
-        assert!(discarded.is_empty());
-        assert_eq!(model.released, [request.id()]);
-        assert_eq!(engine.cache_free_parent_count(), Some(8));
-        assert!(!engine.has_work());
-    }
-}
-
-#[test]
 fn rows_finishing_by_length_mid_chain_match_synchronous_output() {
     let limits = [3, 6, 7, 40];
     let run = |overlapped: bool| {
@@ -2315,6 +2265,116 @@ fn rows_finishing_by_length_mid_chain_match_synchronous_output() {
         assert_eq!(result.len(), limit);
     }
     assert!(continuations > 0);
+}
+
+#[test]
+fn continuation_stops_before_a_length_limit_can_discard_a_successor() {
+    let make_engine = |maximum| {
+        EngineCore::new(
+            RunnerConfig {
+                cache_layout: Some(
+                    KvLayout::new(
+                        32,
+                        vec![KvGroupLayout::new(128, 1, KvRetention::FullContext).unwrap()],
+                    )
+                    .unwrap(),
+                ),
+                continuation_prefill: true,
+                max_accepted_per_step: maximum,
+                ..Default::default()
+            },
+            4,
+            512,
+            SchedulerConfig::default(),
+            false,
+        )
+        .unwrap()
+    };
+
+    for (maximum, limit, tokens_per_step) in [(1u32, 6usize, 1u32), (4, 16, 4), (2, 6, 1)] {
+        let run = |overlapped: bool| {
+            let mut engine = make_engine(maximum);
+            let mut model = Model::default();
+            let request = engine.submit(input(vec![1; 16], limit)).unwrap();
+            let mut decode_steps = 0usize;
+            let mut continuations = 0usize;
+            let mut next_token = 10u32;
+            let mut make_output = |plan: &ExecutionPlan<&'static str>| {
+                let width = if plan.phase == resin_core::Phase::Prefill {
+                    1
+                } else {
+                    decode_steps += 1;
+                    tokens_per_step
+                };
+                let tokens: Vec<u32> = (next_token..next_token + width).collect();
+                next_token += width;
+                OwnedTokenRows::new(tokens, vec![0, width]).unwrap()
+            };
+            while engine.has_work() {
+                let Some(plan) = engine.prepare_overlap_step(&mut model, None).unwrap() else {
+                    break;
+                };
+                let chained = overlapped && engine.retain_continuation(&plan);
+                let mut output = make_output(&plan);
+                while chained && engine.has_continuation() {
+                    let next = engine.continuation_plan().unwrap().unwrap();
+                    let following = make_output(&next);
+                    engine
+                        .complete_continuing_step_with(&mut model, Ok(output.view()), Ok)
+                        .unwrap();
+                    output = following;
+                    continuations += 1;
+                }
+                engine
+                    .complete_step_with(&mut model, Ok(output.view()), Ok)
+                    .unwrap();
+            }
+            (request.take_result().unwrap(), decode_steps, continuations)
+        };
+
+        let (sync_result, sync_steps, _) = run(false);
+        let (overlap_result, overlap_steps, continuations) = run(true);
+        assert_eq!(overlap_result, sync_result, "max={maximum}, limit={limit}");
+        assert_eq!(
+            overlap_steps, sync_steps,
+            "overlap ran a discarded decode step past max_output_tokens (max={maximum}, limit={limit})"
+        );
+        assert!(
+            continuations > 0,
+            "expected overlap before final step (max={maximum}, limit={limit})"
+        );
+    }
+
+    for maximum in [1u32, 4] {
+        let mut engine = make_engine(maximum);
+        let mut model = Model::default();
+        let request = engine
+            .submit(input(vec![1; 16], maximum as usize + 2))
+            .unwrap();
+        engine.step(&mut model).unwrap();
+        let plan = engine
+            .prepare_overlap_step(&mut model, None)
+            .unwrap()
+            .unwrap();
+        assert!(
+            engine.retain_continuation(&plan),
+            "remaining == maximum + 1 must still continue (max={maximum})"
+        );
+        engine.continuation_plan().unwrap().unwrap();
+        engine
+            .complete_continuing_step_with(&mut model, TokenRows::new(&[3], &[0, 1]), Ok)
+            .unwrap();
+        assert!(
+            !engine.has_continuation(),
+            "remaining == maximum must drain without another successor (max={maximum})"
+        );
+        assert!(engine.continuation_plan().unwrap().is_none());
+        engine
+            .complete_step_with(&mut model, TokenRows::new(&[4], &[0, 1]), Ok)
+            .unwrap();
+        assert!(!request.done() || maximum == 1);
+        engine.close(&mut model).unwrap();
+    }
 }
 
 #[test]
