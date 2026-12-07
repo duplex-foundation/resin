@@ -1596,11 +1596,23 @@ async fn completions_reject_unsupported_or_malformed_requests() {
         (json!({"prompt": [[1], [2]]}), StatusCode::BAD_REQUEST),
         (json!({"prompt": "hi", "n": 2}), StatusCode::BAD_REQUEST),
         (
+            json!({"prompt": "hi", "best_of": 2}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
             json!({"prompt": "hi", "echo": true}),
             StatusCode::BAD_REQUEST,
         ),
         (
+            json!({"prompt": "hi", "logprobs": 0}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
             json!({"prompt": "hi", "logprobs": 1}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({"prompt": "hi", "prompt_logprobs": 1}),
             StatusCode::BAD_REQUEST,
         ),
         (
@@ -1639,7 +1651,8 @@ async fn completions_reject_unsupported_or_malformed_requests() {
 async fn completions_accept_null_optional_fields_sent_by_benchmark_clients() {
     let request = recorded_completion(json!({
         "prompt": "hi", "max_tokens": 3, "temperature": 0.0, "top_p": 1.0,
-        "logprobs": null, "ignore_eos": true, "stop": null, "n": 1, "echo": false,
+        "logprobs": null, "prompt_logprobs": null, "ignore_eos": true, "stop": null,
+        "n": 1, "best_of": 1, "echo": false,
     }))
     .await;
     assert_eq!(request["temperature"], 0.0);
@@ -1689,6 +1702,29 @@ async fn ignore_eos_is_a_typed_completions_flag_that_chat_rejects() {
         let (status, _) = json_response(test_router(), chat(value)).await;
         assert_eq!(status, StatusCode::OK);
     }
+
+    let messages = |value: Value| {
+        let body = json!({
+            "model": "test-model", "ignore_eos": value, "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hi"}],
+        });
+        Request::post("/v1/messages")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    let (status, body) = json_response(test_router(), messages(json!(true))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("/v1/completions")
+    );
+    for value in [json!(false), json!(null)] {
+        let (status, _) = json_response(test_router(), messages(value)).await;
+        assert_eq!(status, StatusCode::OK);
+    }
 }
 
 #[tokio::test]
@@ -1712,50 +1748,13 @@ async fn completions_follow_the_openai_route_flag() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn slow_first_event_on_completion_stream_has_no_sse_comment_line() {
-    let (jobs, mut receiver) = mpsc::channel::<GenerationJob>(1);
-    tokio::spawn(async move {
-        let job = receiver.recv().await.unwrap();
-        tokio::time::sleep(std::time::Duration::from_secs(16)).await;
-        job.events
-            .try_send(GenerationEvent::TextDelta {
-                delta: "hi".to_owned(),
-                logprobs: vec![],
-            })
-            .unwrap();
-        job.events
-            .try_send(GenerationEvent::Finished {
-                reason: FinishReason::Stop,
-                input_tokens: 1,
-                cached_tokens: 0,
-                output_tokens: 1,
-                elapsed_ms: 16_000.0,
-                generation_elapsed_ms: 1.0,
-                time_to_first_token_ms: 16_000.0,
-            })
-            .unwrap();
-    });
-    let app = router("test-model", jobs, None, RouteConfig::default(), None);
-    let response = app
-        .oneshot(completion_request(json!({
-            "prompt": "hi",
-            "stream": true,
-        })))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = response.into_body().collect().await.unwrap().to_bytes();
-    let text = std::str::from_utf8(&body).unwrap();
-    assert!(
-        text.lines().all(|line| !line.starts_with(':')),
-        "emitted an SSE comment: {text:?}"
-    );
-    assert!(text.contains("hi"), "{text}");
-}
-
-#[tokio::test(start_paused = true)]
-async fn slow_first_event_on_openai_streams_has_no_sse_comment_line() {
-    for path in ["/v1/chat/completions", "/v1/responses"] {
+async fn slow_first_event_sends_sse_comments_only_on_messages() {
+    for (path, comment) in [
+        ("/v1/completions", false),
+        ("/v1/chat/completions", false),
+        ("/v1/responses", false),
+        ("/v1/messages", true),
+    ] {
         let (jobs, mut receiver) = mpsc::channel::<GenerationJob>(1);
         tokio::spawn(async move {
             let job = receiver.recv().await.unwrap();
@@ -1782,13 +1781,19 @@ async fn slow_first_event_on_openai_streams_has_no_sse_comment_line() {
                 .unwrap();
         });
         let app = router("test-model", jobs, None, RouteConfig::default(), None);
-        let response = app.oneshot(generation_request(path, true)).await.unwrap();
+        let request = if path == "/v1/completions" {
+            completion_request(json!({"prompt": "hi", "stream": true}))
+        } else {
+            generation_request(path, true)
+        };
+        let response = app.oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK, "{path}");
         let body = response.into_body().collect().await.unwrap().to_bytes();
         let text = std::str::from_utf8(&body).unwrap();
-        assert!(
-            text.lines().all(|line| !line.starts_with(':')),
-            "{path} emitted an SSE comment: {text:?}"
+        assert_eq!(
+            text.lines().any(|line| line.starts_with(':')),
+            comment,
+            "{path}: {text:?}"
         );
         assert!(text.contains("hi"), "{path}: {text}");
     }

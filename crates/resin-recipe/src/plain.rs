@@ -5,17 +5,24 @@ use crate::{
 
 /// Decode generated tokens as plain text, with no reasoning or tool grammar.
 ///
-/// Stop tokens are dropped from the text but never end the response, so a
-/// request that ignores stop tokens keeps producing text past them.
+/// Stop tokens and other special tokens are dropped from the text but never
+/// end the response, so a request that ignores stop tokens keeps producing
+/// text past them.
 pub type PlainParser = Parser<PlainGrammar>;
 
 pub struct PlainGrammar {
-    stop_token_ids: Vec<u32>,
+    control_token_ids: Vec<u32>,
 }
 
 impl PlainParser {
-    pub fn new(decoder: Box<dyn Decoder>, stop_token_ids: Vec<u32>) -> Self {
-        Self::with_grammar(PlainGrammar { stop_token_ids }, decoder)
+    pub fn new(
+        decoder: Box<dyn Decoder>,
+        stop_token_ids: Vec<u32>,
+        special_token_ids: Vec<u32>,
+    ) -> Self {
+        let mut control_token_ids = stop_token_ids;
+        control_token_ids.extend(special_token_ids);
+        Self::with_grammar(PlainGrammar { control_token_ids }, decoder)
     }
 }
 
@@ -24,7 +31,7 @@ impl Grammar for PlainGrammar {
         Some("content")
     }
     fn is_control(&self, id: u32) -> bool {
-        self.stop_token_ids.contains(&id)
+        self.control_token_ids.contains(&id)
     }
     fn text(&mut self, text: AttributedText, events: &mut EventSink) -> Result<(), Error> {
         if !text.is_empty() {
@@ -71,7 +78,7 @@ mod tests {
 
     #[test]
     fn stop_tokens_vanish_from_text_and_do_not_end_the_response() {
-        let mut parser = PlainParser::new(Box::new(Letters), vec![STOP]);
+        let mut parser = PlainParser::new(Box::new(Letters), vec![STOP], vec![]);
         let mut output = text(parser.feed(&[1, 2]).unwrap());
         output += &text(parser.feed(&[STOP, 3, STOP, 4]).unwrap());
         output += &text(parser.finish(FinishReason::Length).unwrap());
@@ -80,7 +87,15 @@ mod tests {
 
     #[test]
     fn without_stop_tokens_every_token_is_text() {
-        let mut parser = PlainParser::new(Box::new(Letters), vec![]);
+        let mut parser = PlainParser::new(Box::new(Letters), vec![], vec![]);
         assert_eq!(text(parser.feed(&[STOP, 1]).unwrap()), "ab");
+    }
+
+    #[test]
+    fn non_stop_special_tokens_vanish_and_do_not_end_the_response() {
+        let mut parser = PlainParser::new(Box::new(Letters), vec![STOP], vec![2]);
+        let mut output = text(parser.feed(&[1, 2, 3]).unwrap());
+        output += &text(parser.finish(FinishReason::Length).unwrap());
+        assert_eq!(output, "bd");
     }
 }

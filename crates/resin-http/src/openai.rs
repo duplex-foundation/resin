@@ -136,6 +136,7 @@ pub(crate) struct CompletionRequest {
     top_k: Option<u32>,
     seed: Option<i64>,
     logprobs: Option<u32>,
+    prompt_logprobs: Option<u32>,
     echo: Option<bool>,
     ignore_eos: Option<bool>,
     routed_dp_rank: Option<Value>,
@@ -145,6 +146,7 @@ pub(crate) struct CompletionRequest {
     #[serde(default)]
     stream_options: StreamOptions,
     n: Option<u32>,
+    best_of: Option<u32>,
     cache_salt: Option<String>,
     #[serde(flatten)]
     extra: BTreeMap<String, Value>,
@@ -461,12 +463,20 @@ fn completion_request(
     if body.n.unwrap_or(1) != 1 {
         return Err(invalid_request("Resin currently supports only n=1"));
     }
+    if body.best_of.unwrap_or(1) != 1 {
+        return Err(invalid_request("Resin currently supports only best_of=1"));
+    }
     if body.echo == Some(true) {
         return Err(invalid_request("Resin does not support echo"));
     }
     if body.logprobs.is_some() {
         return Err(invalid_request(
             "/v1/completions does not return logprobs; use /v1/chat/completions",
+        ));
+    }
+    if body.prompt_logprobs.is_some() {
+        return Err(invalid_request(
+            "/v1/completions does not return prompt logprobs; use /v1/chat/completions",
         ));
     }
     if body.max_tokens == Some(0) {

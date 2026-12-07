@@ -38,6 +38,7 @@ pub(crate) struct MessagesRequest {
     top_k: Option<u32>,
     #[serde(default)]
     stop_sequences: Vec<String>,
+    ignore_eos: Option<bool>,
     thinking: Option<Value>,
     #[serde(default)]
     stream: bool,
@@ -98,6 +99,11 @@ fn conversation_request(
         return Err(invalid_request("max_tokens must be positive"));
     }
     validate_sampling(body.temperature, body.top_p, body.top_k, None)?;
+    if body.ignore_eos == Some(true) {
+        return Err(invalid_request(
+            "ignore_eos is supported only by /v1/completions",
+        ));
+    }
     if body.stop_sequences.iter().any(String::is_empty) {
         return Err(invalid_request("stop sequences must not be empty"));
     }

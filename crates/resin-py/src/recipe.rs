@@ -182,6 +182,19 @@ impl RecipeTokenizer {
         }
     }
 
+    /// Added special-token IDs from the native snapshot. Empty when the
+    /// tokenizer has no snapshot, because those IDs are not available.
+    fn special_token_ids(&self) -> Vec<u32> {
+        let Some(tokenizer) = self.native() else {
+            return Vec::new();
+        };
+        tokenizer
+            .get_added_tokens_decoder()
+            .into_iter()
+            .filter_map(|(id, token)| token.special.then_some(id))
+            .collect()
+    }
+
     fn decoder(&self) -> Result<Box<dyn Decoder>, Error> {
         match &self.source {
             TokenizerSource::Native(tokenizer, _) => {
@@ -535,12 +548,17 @@ impl NativeRecipe {
                 .detach(|| self.encoder.encode_text(text))
                 .map_err(recipe_error)?,
             RawPrompt::TokenIds(ids) => {
-                let unknown = py.detach(|| {
-                    let tokenizer = self.tokenizer.native()?;
-                    ids.iter()
+                let unknown = py.detach(|| -> PyResult<Option<u32>> {
+                    let Some(tokenizer) = self.tokenizer.native() else {
+                        return Err(PyValueError::new_err(
+                            "token-id prompts require a native tokenizer snapshot",
+                        ));
+                    };
+                    Ok(ids
+                        .iter()
                         .copied()
-                        .find(|&id| tokenizer.id_to_token(id).is_none())
-                });
+                        .find(|&id| tokenizer.id_to_token(id).is_none()))
+                })?;
                 if let Some(id) = unknown {
                     return Err(PyValueError::new_err(format!(
                         "prompt token id {id} is outside the tokenizer vocabulary"
@@ -627,7 +645,10 @@ impl NativeRecipe {
             let decoder = self.tokenizer.decoder().map_err(recipe_error)?;
             if seed.plain {
                 let stops = self.resolved_stop_token_ids()?.to_vec();
-                return Ok(Box::new(PlainParser::new(decoder, stops)) as Box<dyn ResponseParser>);
+                let specials = self.tokenizer.special_token_ids();
+                return Ok(
+                    Box::new(PlainParser::new(decoder, stops, specials)) as Box<dyn ResponseParser>
+                );
             }
             self.recipe
                 .create_parser(

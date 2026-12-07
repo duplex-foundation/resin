@@ -11,8 +11,9 @@ use crate::{AttributedText, Decoder, Error};
 /// Streaming decoder for the supported stock tokenizers, with owned state and a
 /// shared tokenizer.
 ///
-/// Emits finalized text on every push and holds back at most 3 incomplete
-/// trailing UTF-8 bytes; definitively invalid bytes become U+FFFD immediately.
+/// Emits finalized text on every push unless the whole pending buffer is at
+/// most 3 bytes and ends with an incomplete scalar, which waits as one unit;
+/// definitively invalid bytes become U+FFFD immediately.
 pub struct TokenizerDecoder {
     tokenizer: Arc<Tokenizer>,
     trace: trace::Trace,

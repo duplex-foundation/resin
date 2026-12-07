@@ -129,18 +129,6 @@ def test_eos_stops_generation_by_default():
         assert errors == []
 
 
-def test_chat_rejects_ignore_eos_because_response_grammars_end_at_eos():
-    server, _, _ = serve_scripted("ab$cd")
-    with server as (_, _, _, errors, base, _):
-        chat = {"model": "test", "messages": [{"role": "user", "content": "hi"}]}
-        with pytest.raises(urllib.error.HTTPError) as failure:
-            send(base, "/v1/chat/completions", chat | {"ignore_eos": True})
-        assert failure.value.code == 400
-        with send(base, "/v1/chat/completions", chat | {"ignore_eos": False}) as r:
-            assert r.status == 200
-        assert errors == []
-
-
 def test_unknown_token_ids_are_rejected_before_the_engine_sees_them():
     server, runner, _ = serve_scripted("ab$cd")
     with server as (_, engine, _, errors, base, _):
@@ -148,6 +136,42 @@ def test_unknown_token_ids_are_rejected_before_the_engine_sees_them():
             complete(base, {"prompt": [10**6], "max_tokens": 2})
         assert "outside the tokenizer vocabulary" in failure.value.read().decode()
         assert runner.prompts == []
+        assert not engine.has_work()
+        assert errors == []
+
+
+def test_completion_omits_non_stop_special_tokens():
+    recipe, tokenizer = native_recipe()
+    marker = tokenizer.token_to_id("<｜User｜>")
+    assert marker is not None
+    pieces = [tokenizer.encode(char).ids[0] for char in "ab"]
+    runner = ScriptedRunner([pieces[0], marker, pieces[1]])
+    with running_server(runner, recipe) as (_, _, _, errors, base, _):
+        body = complete(base, {"prompt": "hi", "max_tokens": 3})
+        assert body["choices"][0]["text"] == "ab"
+        assert body["choices"][0]["finish_reason"] == "length"
+        assert errors == []
+
+
+class _BareTokenizer:
+    """Decode-only tokenizer with no Rust snapshot."""
+
+    def encode(self, text, add_special_tokens=False):
+        return [ord(char) for char in text]
+
+    def decode(self, ids, skip_special_tokens=False):
+        return ""
+
+    def token_to_id(self, token):
+        return 1
+
+
+def test_token_id_prompts_require_a_native_tokenizer_snapshot():
+    recipe = get_native_recipe("deepseek_v41", _BareTokenizer())
+    with running_server(Runner(), recipe) as (_, engine, _, errors, base, _):
+        with pytest.raises(urllib.error.HTTPError) as failure:
+            complete(base, {"prompt": [1], "max_tokens": 1})
+        assert "native tokenizer snapshot" in failure.value.read().decode()
         assert not engine.has_work()
         assert errors == []
 

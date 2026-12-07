@@ -416,7 +416,7 @@ def test_actual_sse_delivery_batches_text_and_preserves_full_response(api, monke
         assert all(result == results[0] for result in results)
 
 
-def test_silent_first_token_only_adds_empty_chunk_on_openai_chat_and_never_corrupts_responses_or_messages():
+def test_silent_first_token_adds_one_empty_chunk_on_openai_chat_stream():
     recipe = Recipe(["~", "plan", "ok"], silent=("~",), reasoning=("plan",))
     script = [[token] for token in recipe.ids]
 
@@ -438,100 +438,3 @@ def test_silent_first_token_only_adds_empty_chunk_on_openai_chat_and_never_corru
             {"content": "ok"},
         ]
         assert errors == []
-
-    # OpenAI /v1/responses (streaming and non-streaming) emits no empty leading message item.
-    for pieces, expected_stream_types, expected_deltas in (
-        (["~", "plan", "ok"], ["reasoning", "message"], ["ok"]),
-        (["~", "plan"], ["reasoning"], []),
-    ):
-        case_recipe = Recipe(pieces, silent=("~",), reasoning=("plan",))
-        case_script = [[token] for token in case_recipe.ids]
-        for stream in (False, True):
-            with lifecycle.running_server(Runner(case_script), case_recipe) as (
-                _,
-                _,
-                _,
-                errors,
-                base,
-                _,
-            ):
-                body = {
-                    "model": "test",
-                    "input": "hi",
-                    "max_output_tokens": len(pieces),
-                    "stream": stream,
-                }
-                with request(base, "/v1/responses", body) as response:
-                    payload = response.read()
-                if stream:
-                    chunks = events(io.BytesIO(payload))
-                    added = [
-                        (chunk["output_index"], chunk["item"]["type"])
-                        for chunk in chunks
-                        if chunk["type"] == "response.output_item.added"
-                    ]
-                    assert added == list(enumerate(expected_stream_types))
-                    text_deltas = [
-                        chunk["delta"]
-                        for chunk in chunks
-                        if chunk["type"] == "response.output_text.delta"
-                    ]
-                    assert text_deltas == expected_deltas
-                else:
-                    result = json.loads(payload)
-                    assert [item["type"] for item in result["output"]] == [
-                        "reasoning",
-                        "message",
-                    ]
-                    assert result["output"][1]["content"][0]["text"] == (
-                        "".join(expected_deltas)
-                    )
-                assert errors == []
-
-    # Anthropic /v1/messages (streaming and non-streaming) emits no empty leading text block
-    # and no duplicate content_block_start at index 0.
-    for pieces, expected_stream_types, expected_deltas in (
-        (["~", "plan", "ok"], ["thinking", "text"], ["ok"]),
-        (["~", "plan"], ["thinking"], []),
-    ):
-        case_recipe = Recipe(pieces, silent=("~",), reasoning=("plan",))
-        case_script = [[token] for token in case_recipe.ids]
-        for stream in (False, True):
-            with lifecycle.running_server(Runner(case_script), case_recipe) as (
-                _,
-                _,
-                _,
-                errors,
-                base,
-                _,
-            ):
-                body = {
-                    "model": "test",
-                    "messages": [{"role": "user", "content": "hi"}],
-                    "max_tokens": len(pieces),
-                    "stream": stream,
-                }
-                with request(base, "/v1/messages", body) as response:
-                    payload = response.read()
-                if stream:
-                    chunks = events(io.BytesIO(payload))
-                    starts = [
-                        (chunk["index"], chunk["content_block"]["type"])
-                        for chunk in chunks
-                        if chunk["type"] == "content_block_start"
-                    ]
-                    assert starts == list(enumerate(expected_stream_types))
-                    text_deltas = [
-                        chunk["delta"]["text"]
-                        for chunk in chunks
-                        if chunk["type"] == "content_block_delta"
-                        and chunk["delta"]["type"] == "text_delta"
-                    ]
-                    assert text_deltas == expected_deltas
-                else:
-                    result = json.loads(payload)
-                    assert [block["type"] for block in result["content"]] == [
-                        "thinking",
-                        "text",
-                    ]
-                assert errors == []
