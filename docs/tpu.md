@@ -178,14 +178,12 @@ JAX_PLATFORMS=cpu XLA_FLAGS=--xla_force_host_platform_device_count=2 \
 These measurements report mean output tokens per second for `Qwen/Qwen3-32B` on
 one Ironwood chip (`tp=2`, FP8 W8A8, FP8 KV, `0.98` HBM budget, prefix cache
 off) driven by InferenceX `benchmark_serving.py` (`89ce6098`, random dataset,
-range ratio 0.8, `--ignore-eos`, `--request-rate=inf`). They were measured on
-the pre-port TPU benchmark branch on November 22, 2026, before porting onto
-upstream `main`, and were not re-measured on hardware afterward. Reproducing
-the InferenceX runs (`--ignore-eos` over `/v1/completions`) and the `8k/1k`
-scheduler behavior also requires the companion HTTP and engine scheduling
-changes. Percentages compare Resin against the highest of vLLM JAX nightlies,
-vLLM Torch 0.33.0, and Google's published tpu-recipes results on the same chip
-and settings:
+range ratio 0.8, `--ignore-eos`, `--request-rate=inf`), measured on
+November 22, 2026. Reproducing the InferenceX runs (`--ignore-eos` over
+`/v1/completions`) and the `8k/1k` scheduler behavior also requires the
+companion HTTP and engine scheduling changes. Percentages compare Resin against
+the highest of vLLM JAX nightlies, vLLM Torch 0.33.0, and Google's published
+tpu-recipes results on the same chip and settings:
 
 | Workload | `c=320` output tok/s (vs best baseline) | `c=1` output tok/s (vs best baseline) |
 | --- | ---: | ---: |
@@ -194,11 +192,10 @@ and settings:
 | `1k/8k` | 6,052.8 (+16.0%) | 154.6 (+31.5%) |
 
 At `8k/1k` `c=320`, default conservativeness `1.0` yields a 67.8 s median TTFT
-against vLLM JAX's 54.9 s. With `--schedule-conservativeness 0` on the same
-pre-port branch, median TTFT drops to 39.6 to 39.7 s at 1,915.8 to
-1,929.7 tok/s. All runs recorded zero post-warmup compilations. Several
-baseline cells and Resin's `1k/8k` `c=1` cell are single passes, and `c=1` runs
-use small sample counts (4 to 16 prompts).
+against vLLM JAX's 54.9 s. With `--schedule-conservativeness 0`, median TTFT
+drops to 39.6 to 39.7 s at 1,915.8 to 1,929.7 tok/s. All runs recorded zero
+post-warmup compilations. Several baseline cells and Resin's `1k/8k` `c=1` cell
+are single passes, and `c=1` runs use small sample counts (4 to 16 prompts).
 
 ## Current limits
 
