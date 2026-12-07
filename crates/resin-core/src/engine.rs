@@ -1134,15 +1134,15 @@ impl<P: Clone> EngineCore<P> {
     }
 
     pub fn has_continuation(&self) -> bool {
-        self.admission_blocked()
-            && self.in_flight.as_ref().is_some_and(|batch| {
-                batch.continuation.as_ref().is_some_and(|continuation| {
-                    continuation.issued.is_none()
-                        && *continuation
-                            .ready
-                            .get_or_init(|| self.can_continue(batch, &continuation.plan))
-                })
+        self.in_flight.as_ref().is_some_and(|batch| {
+            batch.continuation.as_ref().is_some_and(|continuation| {
+                continuation.issued.is_none()
+                    && self.admission_blocked()
+                    && *continuation
+                        .ready
+                        .get_or_init(|| self.can_continue(batch, &continuation.plan))
             })
+        })
     }
 
     /// Harvest an enqueued result using the same atomic commit as synchronous execution.
