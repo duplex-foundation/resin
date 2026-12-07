@@ -91,9 +91,10 @@ from the completed output. A single writer lease transfers between safe decode
 continuations. Waiting requests that the running limit or the KV admission
 estimate keeps out do not stop overlap. A request that becomes admissible, a
 stop token, an output-budget boundary, cancellation, close and the end of the
-continuation lease drain before changing ownership. The lease covers a full history page of
-progress plus the write envelope, rounded up to whole pages. If the pool cannot
-reserve that for every row, it covers 32 tokens, then only the write envelope. Failures after enqueue retain owners in quarantine.
+continuation lease drain before changing ownership. The lease covers a full
+history page of progress plus the write envelope, rounded up to whole pages.
+If the pool cannot reserve that for every row, it covers 32 tokens, then only
+the write envelope. Failures after enqueue retain owners in quarantine.
 
 The fast path requires a stable decode cohort, more than one maximum-size
 output step remaining, sufficient context budget, and both write spans inside
