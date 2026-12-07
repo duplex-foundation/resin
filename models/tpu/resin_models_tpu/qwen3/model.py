@@ -43,6 +43,8 @@ from resin.backend.tpu.kernels import (
     fp8_matmul,
     fused_add_rms_norm,
     fused_add_rms_norm_fp8_quant,
+    get_tpu_version,
+    half_swap_perm,
     local_fp8_row_matmul_async_rs,
     pallas_fp8_gate_up_swiglu,
     pallas_qkv_norm_rope_pack,
@@ -55,10 +57,9 @@ from resin.backend.tpu.kernels import (
     sharded_fp8_matmul_reduce_scatter,
     sharded_fp8_qkv_norm_rope_pack,
     sharded_fp8_row_matmul_async_ar,
+    slice_rope_cache_128,
     xla_fp8_gate_up_swiglu,
 )
-from resin.backend.tpu.kernels._rpa_v3_pallas import get_tpu_version
-from resin.backend.tpu.kernels.norm_rope import _half_swap_perm, _slice_rope_cache_128
 from resin.backend.tpu.mesh import TP_AXIS, tp_size
 from resin.backend.tpu.metadata import ModelInputs
 from resin.models.qwen3.config import Qwen3Config
@@ -96,7 +97,7 @@ class Qwen3Params(NamedTuple):
     layers: tuple[LayerParams, ...]
     norm: jax.Array
     lm_head: jax.Array
-    rope_cache: tuple[jax.Array, jax.Array] | None = None
+    rope_cache: tuple[jax.Array, jax.Array]
 
 
 def check_tensor_parallel(config: Qwen3Config, tp: int) -> None:
@@ -135,10 +136,8 @@ class Qwen3Model:
     kv_dtype: Any
     page_tokens: int = 256
     impl: AttentionImpl | None = None
-    prefill_matmul_backend: MatmulBackend = "auto"
     decode_matmul_mode: DecodeMatmulMode = "auto"
     decode_async_all_reduce: bool = True
-    fuse_unpack_attn_quant: bool = True
     sequence_parallel_min_tokens: int = _PREFILL_MATMUL_MIN_TOKENS
     _force_fused_qkv_pack_interpret: bool = field(default=False, repr=False)
     _force_decode_pallas_interpret: bool = field(default=False, repr=False)
@@ -162,15 +161,10 @@ class Qwen3Model:
             ),
         )
 
-    def _can_use_fused_qkv_pack(
-        self,
-        act_dtype: Any,
-        rope_cache: tuple[jax.Array, jax.Array] | None,
-    ) -> bool:
+    def _can_use_fused_qkv_pack(self, act_dtype: Any) -> bool:
         return (
             self.config.head_dim == 128
             and jnp.dtype(act_dtype) == jnp.bfloat16
-            and rope_cache is not None
             and (get_tpu_version() >= 6 or self._force_fused_qkv_pack_interpret)
         )
 
@@ -224,7 +218,7 @@ class Qwen3Model:
         weights: LayerParams,
         kv_cache: jax.Array,
         inputs: ModelInputs,
-        rope_cache: tuple[jax.Array, jax.Array] | None,
+        rope_cache: tuple[jax.Array, jax.Array],
         *,
         cos_sin_pos: tuple[jax.Array, jax.Array] | None = None,
         perm_128: jax.Array | None = None,
@@ -240,16 +234,15 @@ class Qwen3Model:
         local_heads = heads // tp
         local_kv_heads = kv_heads // tp
 
-        use_fused_pack = self._can_use_fused_qkv_pack(qkv_out.dtype, rope_cache)
+        use_fused_pack = self._can_use_fused_qkv_pack(qkv_out.dtype)
         if use_fused_pack:
-            assert rope_cache is not None
             cos_pos, sin_pos = (
-                _slice_rope_cache_128(inputs.positions, rope_cache)
+                slice_rope_cache_128(inputs.positions, rope_cache)
                 if cos_sin_pos is None
                 else cos_sin_pos
             )
             eff_perm = (
-                _half_swap_perm(128, dtype=jnp.bfloat16)
+                half_swap_perm(128, dtype=jnp.bfloat16)
                 if perm_128 is None
                 else perm_128
             )
@@ -309,84 +302,53 @@ class Qwen3Model:
         local_q_dim = local_heads * head_dim
         local_kv_dim = local_kv_heads * head_dim
 
-        if rope_cache is not None:
-            cos_table, sin_table = rope_cache
+        cos_table, sin_table = rope_cache
 
-            def _split_norm_rope_cached(
-                qkv_local: jax.Array,
-                pos: Any,
-                cos_t: jax.Array,
-                sin_t: jax.Array,
-                qw: jax.Array,
-                kw: jax.Array,
-            ) -> tuple[jax.Array, jax.Array, jax.Array]:
-                q_l = qkv_local[:, :local_q_dim].reshape(tokens, local_heads, head_dim)
-                k_l = qkv_local[:, local_q_dim : local_q_dim + local_kv_dim].reshape(
-                    tokens, local_kv_heads, head_dim
-                )
-                v_l = qkv_local[:, local_q_dim + local_kv_dim :].reshape(
-                    tokens, local_kv_heads, head_dim
-                )
-                q_l = apply_rope(
-                    rms_norm(q_l, qw, eps),
-                    pos,
-                    head_dim,
-                    rope_theta=config.rope_theta,
-                    cos_sin_cache=(cos_t, sin_t),
-                )
-                k_l = apply_rope(
-                    rms_norm(k_l, kw, eps),
-                    pos,
-                    head_dim,
-                    rope_theta=config.rope_theta,
-                    cos_sin_cache=(cos_t, sin_t),
-                )
-                return q_l, k_l, v_l
-
-            q, k, v = jax.shard_map(
-                _split_norm_rope_cached,
-                mesh=self.mesh,
-                in_specs=(ROW, P(), P(), P(), P(), P()),
-                out_specs=(HEADS, HEADS, HEADS),
-                check_vma=False,
-            )(
-                qkv_out,
-                inputs.positions,
-                cos_table,
-                sin_table,
-                weights.q_norm,
-                weights.k_norm,
+        def _split_norm_rope_cached(
+            qkv_local: jax.Array,
+            pos: Any,
+            cos_t: jax.Array,
+            sin_t: jax.Array,
+            qw: jax.Array,
+            kw: jax.Array,
+        ) -> tuple[jax.Array, jax.Array, jax.Array]:
+            q_l = qkv_local[:, :local_q_dim].reshape(tokens, local_heads, head_dim)
+            k_l = qkv_local[:, local_q_dim : local_q_dim + local_kv_dim].reshape(
+                tokens, local_kv_heads, head_dim
             )
-        else:
+            v_l = qkv_local[:, local_q_dim + local_kv_dim :].reshape(
+                tokens, local_kv_heads, head_dim
+            )
+            q_l = apply_rope(
+                rms_norm(q_l, qw, eps),
+                pos,
+                head_dim,
+                rope_theta=config.rope_theta,
+                cos_sin_cache=(cos_t, sin_t),
+            )
+            k_l = apply_rope(
+                rms_norm(k_l, kw, eps),
+                pos,
+                head_dim,
+                rope_theta=config.rope_theta,
+                cos_sin_cache=(cos_t, sin_t),
+            )
+            return q_l, k_l, v_l
 
-            def _split_norm_rope_uncached(
-                qkv_local: jax.Array,
-                pos: Any,
-                qw: jax.Array,
-                kw: jax.Array,
-            ) -> tuple[jax.Array, jax.Array, jax.Array]:
-                q_l = qkv_local[:, :local_q_dim].reshape(tokens, local_heads, head_dim)
-                k_l = qkv_local[:, local_q_dim : local_q_dim + local_kv_dim].reshape(
-                    tokens, local_kv_heads, head_dim
-                )
-                v_l = qkv_local[:, local_q_dim + local_kv_dim :].reshape(
-                    tokens, local_kv_heads, head_dim
-                )
-                q_l = apply_rope(
-                    rms_norm(q_l, qw, eps), pos, head_dim, rope_theta=config.rope_theta
-                )
-                k_l = apply_rope(
-                    rms_norm(k_l, kw, eps), pos, head_dim, rope_theta=config.rope_theta
-                )
-                return q_l, k_l, v_l
-
-            q, k, v = jax.shard_map(
-                _split_norm_rope_uncached,
-                mesh=self.mesh,
-                in_specs=(ROW, P(), P(), P()),
-                out_specs=(HEADS, HEADS, HEADS),
-                check_vma=False,
-            )(qkv_out, inputs.positions, weights.q_norm, weights.k_norm)
+        q, k, v = jax.shard_map(
+            _split_norm_rope_cached,
+            mesh=self.mesh,
+            in_specs=(ROW, P(), P(), P(), P(), P()),
+            out_specs=(HEADS, HEADS, HEADS),
+            check_vma=False,
+        )(
+            qkv_out,
+            inputs.positions,
+            cos_table,
+            sin_table,
+            weights.q_norm,
+            weights.k_norm,
+        )
 
         return paged_attention(
             q,
@@ -400,9 +362,9 @@ class Qwen3Model:
         )
 
     def _resolve_prefill_matmul_backend(self, tokens: int) -> MatmulBackend:
-        if self.prefill_matmul_backend == "auto" and get_tpu_version() >= 7:
+        if get_tpu_version() >= 7:
             return "xla" if tokens <= 1024 else "pallas"
-        return self.prefill_matmul_backend
+        return "auto"
 
     def _hidden_states_fp8_sequence_parallel(
         self, params: Qwen3Params, caches: Caches, inputs: ModelInputs
@@ -426,9 +388,8 @@ class Qwen3Model:
 
         act_dtype = jnp.dtype(params.embed.dtype)
         use_fused_unpack = (
-            self.fuse_unpack_attn_quant
-            and (get_tpu_version() >= 7 or pallas_interp)
-            and self._can_use_fused_qkv_pack(act_dtype, params.rope_cache)
+            (get_tpu_version() >= 7 or pallas_interp)
+            and self._can_use_fused_qkv_pack(act_dtype)
             and (q_width // tp) % 128 == 0
         )
         use_sp_async_rs = (
@@ -969,11 +930,10 @@ class Qwen3Model:
             and proj_backend != "xla"
         )
         use_fused_unpack_quant = (
-            self.fuse_unpack_attn_quant
-            and not is_prefill
+            not is_prefill
             and not row_sync_tp_scale
             and (get_tpu_version() >= 7 or self._force_fused_qkv_pack_interpret)
-            and self._can_use_fused_qkv_pack(act_dtype, params.rope_cache)
+            and self._can_use_fused_qkv_pack(act_dtype)
             and (q_width // tp) % 128 == 0
         )
 
@@ -1020,13 +980,11 @@ class Qwen3Model:
             )
             return _rep_add_norm_quant(row_out, res, norm_w)
 
-        if params.rope_cache is not None and self._can_use_fused_qkv_pack(
-            act_dtype, params.rope_cache
-        ):
-            hoisted_cos_sin: tuple[jax.Array, jax.Array] | None = _slice_rope_cache_128(
+        if self._can_use_fused_qkv_pack(act_dtype):
+            hoisted_cos_sin: tuple[jax.Array, jax.Array] | None = slice_rope_cache_128(
                 inputs.positions, params.rope_cache
             )
-            hoisted_perm: jax.Array | None = _half_swap_perm(128, dtype=jnp.bfloat16)
+            hoisted_perm: jax.Array | None = half_swap_perm(128, dtype=jnp.bfloat16)
         else:
             hoisted_cos_sin = None
             hoisted_perm = None

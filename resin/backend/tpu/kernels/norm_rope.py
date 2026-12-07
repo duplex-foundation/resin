@@ -461,7 +461,7 @@ def _rope_inv_freq(actual_dim: int, rotary_dim: int, rope_theta: float) -> jax.A
     return 1.0 / (rope_theta**fractions)
 
 
-def _half_swap_perm(head_dim: int = 128, dtype: Any = jnp.bfloat16) -> jax.Array:
+def half_swap_perm(head_dim: int = 128, dtype: Any = jnp.bfloat16) -> jax.Array:
     half = head_dim // 2
     eye = jnp.eye(half, dtype=dtype)
     zeros = jnp.zeros((half, half), dtype=dtype)
@@ -517,7 +517,7 @@ def apply_rope(
             ):
                 cos_pos = cos_table[positions][:, None, :].astype(jnp.float32)
                 sin_pos = sin_table[positions][:, None, :].astype(jnp.float32)
-                perm = _half_swap_perm(128, dtype=jnp.bfloat16)
+                perm = half_swap_perm(128, dtype=jnp.bfloat16)
                 swapped = jnp.matmul(
                     inputs.reshape(-1, 128),
                     perm,
@@ -817,7 +817,7 @@ def _qkv_norm_rope_pack_pallas_kernel(
     )
 
 
-def _slice_rope_cache_128(
+def slice_rope_cache_128(
     positions: Any,
     cos_sin_cache: tuple[jax.Array, jax.Array],
 ) -> tuple[jax.Array, jax.Array]:
@@ -880,7 +880,7 @@ def _run_qk_pack_pallas(
             raise ValueError(
                 f"Expected positions shape ({orig_t},), got {positions.shape=}"
             )
-        cos_pos, sin_pos = _slice_rope_cache_128(positions, cos_sin_cache)
+        cos_pos, sin_pos = slice_rope_cache_128(positions, cos_sin_cache)
 
     batch_block = _select_qk_token_block(
         orig_t,
@@ -908,9 +908,7 @@ def _run_qk_pack_pallas(
         if pack_mode == "auto"
         else pack_mode
     )
-    eff_perm = (
-        _half_swap_perm(128, dtype=jnp.bfloat16) if perm_128 is None else perm_128
-    )
+    eff_perm = half_swap_perm(128, dtype=jnp.bfloat16) if perm_128 is None else perm_128
     n_grid = padded_t // batch_block
     b_idx = (lambda _b: 0) if n_grid == 1 else (lambda b: b)
     vmem_limit_bytes = _pallas_vmem_limit_bytes(
@@ -1255,7 +1253,7 @@ def pallas_fp8_qkv_norm_rope_pack(
             raise ValueError(
                 f"Expected positions shape ({orig_t},), got {positions.shape=}"
             )
-        cos_pos, sin_pos = _slice_rope_cache_128(positions, cos_sin_cache)
+        cos_pos, sin_pos = slice_rope_cache_128(positions, cos_sin_cache)
 
     batch_block = align_to(max(8, orig_t), 8)
     padded_t = batch_block
@@ -1285,9 +1283,7 @@ def pallas_fp8_qkv_norm_rope_pack(
         if pack_mode == "auto"
         else pack_mode
     )
-    eff_perm = (
-        _half_swap_perm(128, dtype=jnp.bfloat16) if perm_128 is None else perm_128
-    )
+    eff_perm = half_swap_perm(128, dtype=jnp.bfloat16) if perm_128 is None else perm_128
 
     if tpu_version >= 7 and not is_interpret:
         upper = _DEVICE_VMEM_LIMIT.get(tpu_version, 48 * 1024 * 1024)
@@ -1458,12 +1454,10 @@ def sharded_fp8_qkv_norm_rope_pack(
             raise ValueError(
                 "positions and cos_sin_cache are required when cos_sin_pos is None"
             )
-        cos_pos, sin_pos = _slice_rope_cache_128(positions, cos_sin_cache)
+        cos_pos, sin_pos = slice_rope_cache_128(positions, cos_sin_cache)
     else:
         cos_pos, sin_pos = cos_sin_pos
-    eff_perm = (
-        _half_swap_perm(128, dtype=jnp.bfloat16) if perm_128 is None else perm_128
-    )
+    eff_perm = half_swap_perm(128, dtype=jnp.bfloat16) if perm_128 is None else perm_128
     q_packed_spec = P(TP_AXIS, None, None, None, None)
     kv_merged_spec = P(None, TP_AXIS, None, None)
 
@@ -1752,6 +1746,7 @@ __all__ = [
     "build_rope_cache",
     "fused_add_rms_norm",
     "fused_add_rms_norm_fp8_quant",
+    "half_swap_perm",
     "pallas_fp8_qkv_norm_rope_pack",
     "pallas_qkv_norm_rope_pack",
     "pallas_rms_norm_fp8_quant",
@@ -1759,4 +1754,5 @@ __all__ = [
     "rms_norm",
     "rms_norm_fp8_quant",
     "sharded_fp8_qkv_norm_rope_pack",
+    "slice_rope_cache_128",
 ]

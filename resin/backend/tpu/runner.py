@@ -289,7 +289,6 @@ class TpuRunner:
         assert hidden is not None
         rows = self._put(np.zeros((_SCORE_ROWS, hidden.shape[-1]), np.float32))
         jax.block_until_ready((self._project(self.params, rows), self._arena.caches))
-        self.warmup_compilations = self.compilations.count
         self.benchmark_metadata["warmup_seconds"] = time.perf_counter() - start
         headroom = self._hbm_headroom_bytes()
         if headroom is not None:

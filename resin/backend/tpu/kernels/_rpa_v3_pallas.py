@@ -458,12 +458,23 @@ def _ragged_paged_attention_kernel_loop(
                     wait=False,
                 )
             new_kv_len_start = seq_q_end - kv_left_frm_new
-            _async_copy(
-                kv_hbm_ref.at[pl.ds(new_kv_len_start, bkv_sz_frm_new)],
-                vmem_ref.at[pl.ds(bkv_sz_frm_cache, bkv_sz_frm_new)],
-                sem,
-                wait=False,
-            )
+            if interpret_mode:
+
+                @pl.when(bkv_sz_frm_new > 0)
+                def _():
+                    _async_copy(
+                        kv_hbm_ref.at[pl.ds(new_kv_len_start, bkv_sz_frm_new)],
+                        vmem_ref.at[pl.ds(bkv_sz_frm_cache, bkv_sz_frm_new)],
+                        sem,
+                        wait=False,
+                    )
+            else:
+                _async_copy(
+                    kv_hbm_ref.at[pl.ds(new_kv_len_start, bkv_sz_frm_new)],
+                    vmem_ref.at[pl.ds(bkv_sz_frm_cache, bkv_sz_frm_new)],
+                    sem,
+                    wait=False,
+                )
         else:
             dst = vmem_ref.at[pl.ds(0, bkv_sz_frm_cache + bkv_sz_frm_new)]
             _async_copy(src=dst, dst=dst, sem=sem, wait=True)

@@ -23,7 +23,6 @@ from jax.sharding import PartitionSpec as P
 
 from resin.backend.loading import read_config
 from resin.backend.safetensors import SafetensorReader, indexed_tensor_files
-from resin.backend.tpu.attention import AttentionImpl
 from resin.backend.tpu.kernels import Fp8Weight, build_rope_cache, quantize_fp8_weight
 from resin.backend.tpu.mesh import TP_AXIS
 from resin.models.qwen3.config import Qwen3Config
@@ -197,7 +196,6 @@ def load_model(
     quantization: Quantization = "fp8",
     kv_dtype: Any = None,
     page_tokens: int = 256,
-    impl: AttentionImpl | None = None,
 ) -> tuple[Qwen3Model, Qwen3Params]:
     """Build the model and place its weights on ``mesh``.
 
@@ -216,7 +214,6 @@ def load_model(
         mesh,
         jnp.float8_e4m3fn if kv_dtype is None else kv_dtype,
         page_tokens=page_tokens,
-        impl=impl,
     )
     return model, _Loader(root, config, mesh, quantization).params()
 

@@ -14,6 +14,7 @@ from jax.sharding import PartitionSpec as P
 
 from resin.backend.tpu import reference
 from resin.backend.tpu.arena import KV_PARTITION
+from resin.backend.tpu.kernels import quantize_kv
 from resin.backend.tpu.mesh import TP_AXIS, tp_size
 from resin.backend.tpu.metadata import AttentionMetadata
 
@@ -23,17 +24,6 @@ AttentionImpl = Callable[..., tuple[jax.Array, jax.Array]]
 HEADS = P(None, TP_AXIS, None)
 Q_PACKED_PARTITION = P(TP_AXIS, None, None, None, None)
 KV_MERGED_PARTITION = P(None, TP_AXIS, None, None)
-
-
-def quantize_kv(x: jax.Array, dtype, scale: float | None) -> jax.Array:
-    """Cast new K or V to the cache dtype, saturating 8-bit floats instead of overflowing to NaN."""
-
-    dtype = jnp.dtype(dtype)
-    if dtype.itemsize != 1:
-        return x.astype(dtype)
-    bound = float(jnp.finfo(dtype).max)
-    scaled = x.astype(jnp.float32) / (1.0 if scale is None else scale)
-    return jnp.clip(scaled, -bound, bound).astype(dtype)
 
 
 _KERNEL_MODULE = "resin.backend.tpu.kernels.ragged_paged_attention"

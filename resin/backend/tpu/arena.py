@@ -151,7 +151,7 @@ def plan_capacity(
     temporaries across the whole mesh, on top of the ``1 - memory_utilization``
     share the budget already protects. ``None`` holds back only what is needed
     to keep :data:`MIN_HEADROOM_BYTES` free in total, which is nothing at the
-    default 0.98 utilization. Each group's arrays span every slab, so a slab
+    qwen3-32b preset's 0.98 utilization. Each group's arrays span every slab, so a slab
     costs the sum of the groups' slab bytes.
     """
 
