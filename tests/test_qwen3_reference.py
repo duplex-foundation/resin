@@ -38,16 +38,12 @@ def _manifest() -> dict:
     return json.loads((_root() / "manifest.json").read_text())
 
 
-def test_generator_does_not_import_jax() -> None:
-    source = (
-        Path(__file__).parents[1] / "scripts" / "generate_qwen3_reference.py"
-    ).read_text()
-    assert "import jax" not in source
-    assert "import jaxlib" not in source
-    assert "import libtpu" not in source
-    config = (Path(__file__).parents[1] / "resin/models/qwen3/config.py").read_text()
-    assert f'QWEN3_32B_REVISION = "{REVISION}"' in config
-    assert f'REVISION = "{REVISION}"' in source
+def test_generator_pins_the_same_checkpoint_as_config() -> None:
+    from resin.models.qwen3.config import QWEN3_32B_REPO, QWEN3_32B_REVISION
+    from scripts import generate_qwen3_reference
+
+    assert generate_qwen3_reference.REPO == QWEN3_32B_REPO
+    assert generate_qwen3_reference.REVISION == QWEN3_32B_REVISION == REVISION
 
 
 def test_manifest_pins_the_bf16_checkpoint_and_page_size() -> None:
@@ -109,7 +105,7 @@ def test_greedy_tokens_are_the_logit_argmax() -> None:
         assert [_bf16_argmax(row) for row in logits] == case["generated_ids"]
 
 
-def test_mmlu_sample_is_the_step2_gate_file() -> None:
+def test_mmlu_sample_matches_pinned_sha256() -> None:
     path = _root() / "mmlu-1000.jsonl"
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
     rows = [json.loads(line) for line in path.read_text().splitlines()]

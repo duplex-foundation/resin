@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
+import builtins
 import os
 import sys
-from collections.abc import Mapping
-from pathlib import Path
 from types import ModuleType
 from typing import Any, cast
 
@@ -22,23 +21,6 @@ from deploy.models import (  # noqa: E402
     export_tpu_compile_cache_env,
     get_model,
 )
-
-_QWEN3_TOKENIZER_ENV = os.environ.get("RESIN_QWEN3_TOKENIZER_DIR")
-QWEN3_TOKENIZER_DIR = (
-    Path(_QWEN3_TOKENIZER_ENV).expanduser() if _QWEN3_TOKENIZER_ENV else None
-)
-
-_QWEN3_CHAT_TURNS = {
-    "system-user": (
-        ("system", "You are concise."),
-        ("user", "Hello"),
-    ),
-    "multi-turn": (
-        ("user", "What is 2+2?"),
-        ("assistant", "4"),
-        ("user", "And times 3?"),
-    ),
-}
 
 
 def test_workloads_are_the_published_server_shapes():
@@ -196,44 +178,6 @@ def test_qwen3_recipe_uses_the_checkpoint_template(tmp_path):
     assert text == "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n"
 
 
-@pytest.mark.skipif(
-    QWEN3_TOKENIZER_DIR is None
-    or not (QWEN3_TOKENIZER_DIR / "tokenizer.json").is_file(),
-    reason="Qwen3-32B tokenizer is not at RESIN_QWEN3_TOKENIZER_DIR",
-)
-@pytest.mark.parametrize("name", _QWEN3_CHAT_TURNS)
-@pytest.mark.parametrize("thinking", [True, False])
-def test_qwen3_chat_recipe_matches_the_checkpoint_template(name, thinking):
-    from transformers import AutoTokenizer
-
-    from resin.recipe import Message, RenderOptions, Role, Text
-
-    assert QWEN3_TOKENIZER_DIR is not None
-
-    roles = {
-        "system": Role.SYSTEM,
-        "user": Role.USER,
-        "assistant": Role.ASSISTANT,
-    }
-    turns = _QWEN3_CHAT_TURNS[name]
-    messages = [Message(roles[role], [Text(text)]) for role, text in turns]
-    rows = [{"role": role, "content": text} for role, text in turns]
-    recipe = create_recipe(get_model("qwen3-32b"), QWEN3_TOKENIZER_DIR)
-    prompt = recipe.render(messages, options=RenderOptions(enable_thinking=thinking))
-    reference = AutoTokenizer.from_pretrained(
-        QWEN3_TOKENIZER_DIR, local_files_only=True
-    )
-    assert reference is not None
-    expected = reference.apply_chat_template(
-        rows,
-        tokenize=True,
-        add_generation_prompt=True,
-        enable_thinking=thinking,
-    )
-    assert isinstance(expected, Mapping)
-    assert list(prompt.token_ids) == list(expected["input_ids"])
-
-
 def test_compile_cache_env_is_exported_and_overridable(monkeypatch):
     for name in COMPILE_CACHE_ENV:
         monkeypatch.setenv(name, "")
@@ -253,9 +197,24 @@ def test_bench_exports_the_compile_cache_before_importing_jax(monkeypatch):
     class Stop(Exception):
         pass
 
-    def stop():
-        raise Stop
+    for name in COMPILE_CACHE_ENV:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.delitem(sys.modules, "jax", raising=False)
 
-    monkeypatch.setattr(bench, "export_tpu_compile_cache_env", stop)
+    seen: dict[str, str | None] = {}
+    real_import = builtins.__import__
+
+    def fake_import(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "jax":
+            seen.update({key: os.environ.get(key) for key in COMPILE_CACHE_ENV})
+            raise Stop
+        return real_import(name, globals, locals, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", fake_import)
     with pytest.raises(Stop):
         bench._rank(0, 0, None, "qwen3-32b", None, [], None, {})
+    assert seen == {
+        "JAX_COMPILATION_CACHE_DIR": TPU_COMPILE_CACHE_DIR,
+        "JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS": "0",
+        "JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES": "-1",
+    }

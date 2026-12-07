@@ -6,8 +6,9 @@
 
 The prompt set hits prefill, decode, a cached continuation, and Resin's
 256-token page boundaries. WikiText-2 windows and the pinned MMLU sample
-are written beside the logits. Run this on CPU. The process binds itself
-to NUMA node 1 and caps torch at 56 threads. It does not import JAX.
+are written beside the logits. Run this on CPU. When NUMA node 1 and numactl
+are present, the process binds itself to node 1 and caps torch at up to 56
+threads. It does not import JAX.
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ import argparse
 import hashlib
 import json
 import os
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -62,16 +64,20 @@ def _parse_cpulist(text: str) -> set[int]:
     return cpus
 
 
-def _bind_numa() -> None:
-    """Stay on NUMA node 1. Re-exec under numactl when the affinity is wider."""
+def _bind_numa() -> int | None:
+    """Stay on NUMA node 1 when the host has one. Never re-exec otherwise."""
+    node = Path("/sys/devices/system/node/node1/cpulist")
+    if not node.exists():
+        return None
     if os.environ.get("RESIN_NUMA_BOUND") == "1":
-        return
-    node = Path("/sys/devices/system/node/node1/cpulist").read_text()
-    allowed = _parse_cpulist(node)
+        return 1
+    allowed = _parse_cpulist(node.read_text())
     getaffinity = getattr(os, "sched_getaffinity", None)
     if getaffinity is not None and getaffinity(0) <= allowed:
         os.environ["RESIN_NUMA_BOUND"] = "1"
-        return
+        return 1
+    if shutil.which("numactl") is None:
+        return None
     os.environ["RESIN_NUMA_BOUND"] = "1"
     os.execvp(
         "numactl",
@@ -254,13 +260,12 @@ def _import_torch():
     import torch
 
     _refuse_accelerators()
-    torch.set_num_threads(THREADS)
+    target_threads = min(THREADS, os.cpu_count() or THREADS)
+    torch.set_num_threads(target_threads)
     try:
         torch.set_num_interop_threads(1)
     except RuntimeError as exc:
         print(f"interop threads already set: {exc}", flush=True)
-    if torch.get_num_threads() != THREADS:
-        raise SystemExit(f"torch threads are {torch.get_num_threads()}, want {THREADS}")
     return torch
 
 
@@ -332,7 +337,7 @@ def _save_case(out: Path, case: dict, generated: list[int], logits) -> None:
     case["logits_file"] = f"logits/{case['id']}.npz"
 
 
-def _run(args: argparse.Namespace) -> None:
+def _run(args: argparse.Namespace, *, numa_node: int | None) -> None:
     from transformers import AutoTokenizer
 
     model_dir = Path(args.model_dir)
@@ -450,8 +455,8 @@ def _run(args: argparse.Namespace) -> None:
         ),
         "transformers": transformers.__version__,
         "torch": torch.__version__,
-        "threads": THREADS,
-        "numa_node": 1,
+        "threads": torch.get_num_threads(),
+        "numa_node": numa_node,
         "load_s": load_s,
         "mmlu_sha256": MMLU_SHA256,
         "wikitext": {
@@ -471,9 +476,6 @@ def _run(args: argparse.Namespace) -> None:
 
 
 def main() -> None:
-    _prepare_env()
-    _bind_numa()
-    _refuse_accelerators()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model-dir", required=True)
     parser.add_argument("--mmlu", required=True)
@@ -494,7 +496,10 @@ def main() -> None:
     args = parser.parse_args()
     if args.plan and args.time_one:
         raise SystemExit("pass only one of --plan and --time-one")
-    _run(args)
+    _prepare_env()
+    numa_node = _bind_numa()
+    _refuse_accelerators()
+    _run(args, numa_node=numa_node)
 
 
 if __name__ == "__main__":

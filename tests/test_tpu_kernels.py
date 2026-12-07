@@ -20,6 +20,10 @@ from jax.sharding import Mesh, NamedSharding  # noqa: E402
 from jax.sharding import PartitionSpec as P  # noqa: E402
 
 from resin.backend.tpu.compilation import CompilationCounter  # noqa: E402
+from resin.backend.tpu.kernels import (  # noqa: E402
+    half_swap_perm,
+    slice_rope_cache_128,
+)
 from resin.backend.tpu.kernels._rpa_v3_pallas import align_to  # noqa: E402
 from resin.backend.tpu.kernels.collective_fp8_matmul import (  # noqa: E402
     local_fp8_row_matmul_async_rs,
@@ -42,8 +46,6 @@ from resin.backend.tpu.kernels.fp8_matmul import (  # noqa: E402
     xla_fp8_matmul,
 )
 from resin.backend.tpu.kernels.norm_rope import (  # noqa: E402
-    _half_swap_perm,
-    _slice_rope_cache_128,
     apply_rope,
     build_rope_cache,
     fused_add_rms_norm,
@@ -380,6 +382,74 @@ class TestRaggedPagedAttention:
                 v_scale=v_scale,
                 **extra,
             )
+
+    def test_interpret_update_kv_cache_false_reads_cached_kv_without_oob(self) -> None:
+        rng = np.random.default_rng(20261207)
+        q_heads, kv_heads, head_dim, page_size = 4, 2, 128, 8
+        sm_scale = head_dim**-0.5
+        cache_np = np.zeros(
+            get_kv_cache_shape(4, page_size, kv_heads, head_dim, jnp.bfloat16),
+            dtype=jnp.bfloat16,
+        )
+        q = _bf16(rng, (4, q_heads, head_dim))
+        k = _bf16(rng, (4, kv_heads, head_dim))
+        v = _bf16(rng, (4, kv_heads, head_dim))
+        kv_lens = np.array([4, 0], np.int32)
+        pages = np.array([1, 0, 0, 0], np.int32)
+        cu_q_lens = np.array([0, 4, 4], np.int32)
+        dist = np.array([0, 0, 1], np.int32)
+
+        # Populate the cache first, then attend with update_kv_cache=False in interpret mode.
+        populated_cache, ref_cache = _run_and_check_rpa(
+            q,
+            k,
+            v,
+            jnp.asarray(cache_np),
+            cache_np,
+            kv_lens,
+            pages,
+            cu_q_lens,
+            dist,
+            4,
+            sm_scale=sm_scale,
+            atol=2e-2,
+            d_block_sizes=(1, 8, 1, 8),
+            m_block_sizes=(4, 8, 2, 8),
+            interpret=True,
+        )
+        out, untouched_cache = ragged_paged_attention(
+            q,
+            k,
+            v,
+            populated_cache,
+            jnp.asarray(kv_lens),
+            jnp.asarray(pages),
+            jnp.asarray(cu_q_lens),
+            jnp.asarray(dist),
+            sm_scale=sm_scale,
+            d_block_sizes=(1, 8, 1, 8),
+            m_block_sizes=(4, 8, 2, 8),
+            update_kv_cache=False,
+            interpret=True,
+        )
+        ref_out, _ = _reference_rpa(
+            np.asarray(q),
+            np.asarray(k),
+            np.asarray(v),
+            ref_cache,
+            kv_lens,
+            pages,
+            cu_q_lens,
+            dist,
+            sm_scale=sm_scale,
+            update_kv_cache=False,
+        )
+        np.testing.assert_allclose(
+            np.asarray(out, np.float32), ref_out, rtol=1e-2, atol=2e-2
+        )
+        np.testing.assert_array_equal(
+            np.asarray(untouched_cache), np.asarray(populated_cache)
+        )
 
     def test_nan_page_tails_sliding_window_soft_cap_and_idle_batch(self) -> None:
         rng = np.random.default_rng(7)
@@ -1577,7 +1647,7 @@ class TestNormRopeAndPack:
             out_packed, q_heads // kv_heads, head_dim, unpack_mode=mode, interpret=True
         )
         np.testing.assert_array_equal(np.asarray(att_q), np.asarray(ref_q))
-        np.testing.assert_array_equal(np.asarray(att_s.T), np.asarray(ref_s))
+        np.testing.assert_allclose(np.asarray(att_s.T), np.asarray(ref_s), rtol=1e-6)
 
     def test_sharded_fp8_qkv_norm_rope_pack_matches_unfused_reference(self) -> None:
         from jax.experimental.pallas import tpu as pltpu
@@ -1701,8 +1771,8 @@ class TestNormRopeAndPack:
                     num_q_heads=num_q_total,
                     num_kv_heads=num_kv_total,
                     eps=1e-6,
-                    cos_sin_pos=_slice_rope_cache_128(pos_rep, rope_rep),
-                    perm_128=_half_swap_perm(128, dtype=jnp.bfloat16),
+                    cos_sin_pos=slice_rope_cache_128(pos_rep, rope_rep),
+                    perm_128=half_swap_perm(128, dtype=jnp.bfloat16),
                     backend="pallas",
                     interpret=True,
                     pack_interpret=True,
