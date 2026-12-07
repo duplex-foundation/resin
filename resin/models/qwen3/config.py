@@ -1,7 +1,8 @@
 """Dense Qwen3 checkpoint geometry.
 
-Query and key width is ``num_attention_heads * head_dim``. On the pinned
-Qwen3-32B checkpoint that width is 8192, wider than ``hidden_size``.
+Query width is ``num_attention_heads * head_dim`` (8192 on the pinned
+Qwen3-32B checkpoint, wider than ``hidden_size``); key and value width is
+``num_key_value_heads * head_dim``.
 """
 
 from __future__ import annotations

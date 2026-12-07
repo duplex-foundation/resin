@@ -123,7 +123,7 @@ runs):
 ```bash
 python scripts/tpu_serve.py \
   --model qwen3-32b --checkpoint CHECKPOINT_DIR \
-  --workload 1k/8k --no-prefix-cache
+  --workload 1k/8k
 ```
 
 On a shared TPU host with a chip queue, run through `scripts/tpu_serve.sh` with
@@ -133,7 +133,7 @@ On a shared TPU host with a chip queue, run through `scripts/tpu_serve.sh` with
 ```bash
 RESIN_TPU_QUEUE=/path/to/queue.sh scripts/tpu_serve.sh \
   --model qwen3-32b --checkpoint CHECKPOINT_DIR \
-  --workload 1k/8k --no-prefix-cache
+  --workload 1k/8k
 ```
 
 The preset keeps `--schedule-conservativeness 1.0` by default. For `8k/1k`
@@ -141,7 +141,8 @@ median-TTFT runs, pass `--schedule-conservativeness 0` (see
 [scheduling](scheduler.md)).
 
 To verify a running server and require zero post-warmup compilations, pass the
-Prometheus counter to `scripts/check_server.py`:
+Prometheus counter to `scripts/check_server.py` (if you served with
+`--no-prefix-cache`, also pass `--skip-prefix-cache`):
 
 ```bash
 python scripts/check_server.py http://127.0.0.1:8000 \
@@ -177,10 +178,14 @@ JAX_PLATFORMS=cpu XLA_FLAGS=--xla_force_host_platform_device_count=2 \
 These measurements report mean output tokens per second for `Qwen/Qwen3-32B` on
 one Ironwood chip (`tp=2`, FP8 W8A8, FP8 KV, `0.98` HBM budget, prefix cache
 off) driven by InferenceX `benchmark_serving.py` (`89ce6098`, random dataset,
-range ratio 0.8, `--ignore-eos`, `--request-rate=inf`) on tag
-`tpu-bench-2026-11-22` (commit `1b911e2`, November 22, 2026). Percentages
-compare Resin against the highest of vLLM JAX nightlies, vLLM Torch 0.33.0, and
-Google's published tpu-recipes results on the same chip and settings:
+range ratio 0.8, `--ignore-eos`, `--request-rate=inf`). They were measured on
+the pre-port TPU benchmark branch on November 22, 2026, before porting onto
+upstream `main`, and were not re-measured on hardware afterward. Reproducing
+the InferenceX runs (`--ignore-eos` over `/v1/completions`) and the `8k/1k`
+scheduler behavior also requires the companion HTTP and engine scheduling
+changes. Percentages compare Resin against the highest of vLLM JAX nightlies,
+vLLM Torch 0.33.0, and Google's published tpu-recipes results on the same chip
+and settings:
 
 | Workload | `c=320` output tok/s (vs best baseline) | `c=1` output tok/s (vs best baseline) |
 | --- | ---: | ---: |
@@ -189,18 +194,17 @@ Google's published tpu-recipes results on the same chip and settings:
 | `1k/8k` | 6,052.8 (+16.0%) | 154.6 (+31.5%) |
 
 At `8k/1k` `c=320`, default conservativeness `1.0` yields a 67.8 s median TTFT
-against vLLM JAX's 54.9 s. With `--schedule-conservativeness 0` on commit
-`bdfa34e`, median TTFT drops to 39.6 to 39.7 s at 1,915.8 to 1,929.7 tok/s. All
-runs recorded zero post-warmup compilations. Several baseline cells and Resin's
-`1k/8k` `c=1` cell are single passes, and `c=1` runs use small sample counts
-(4 to 16 prompts).
+against vLLM JAX's 54.9 s. With `--schedule-conservativeness 0` on the same
+pre-port branch, median TTFT drops to 39.6 to 39.7 s at 1,915.8 to
+1,929.7 tok/s. All runs recorded zero post-warmup compilations. Several
+baseline cells and Resin's `1k/8k` `c=1` cell are single passes, and `c=1` runs
+use small sample counts (4 to 16 prompts).
 
 ## Current limits
 
 - Execution is limited to one Ironwood chip (`tp=2`) and one model family
   (`qwen3-32b`).
-- Multimodal inputs, speculative decoding, and prefill/decode phase mixing are
-  unsupported.
+- Multimodal inputs and speculative decoding are unsupported.
 - Cold server startup compiles take 7 to 10 minutes before the compile cache is
   warm.
 - Prefill logits at `T >= 2048` drift slightly from slice/bitcast quantization

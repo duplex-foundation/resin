@@ -8,10 +8,11 @@ The files land in this directory unless you pass `--out`.
 `logits/<case>.npz` holds `logits_bf16` (uint16 bfloat16 bits, one row per
 step), `generated_ids`, and `prompt_ids`. `manifest.json` records the run.
 `wikitext-2-windows.jsonl` holds four 2048-token WikiText-2 raw v1 windows.
-`mmlu-1000.jsonl` is a copy of the step 2 gate sample, sha256
-`aea69f647253862af0c427c27d158f052e749f868d2241fe672ba26e9c0b7476`.
+`mmlu-1000.jsonl` is the pinned 1000-question MMLU evaluation sample, sha256
+`aea69f647253862af0c427c27d158f052e749f868d2241fe672ba26e9c0b7476`; `--mmlu`
+must be that exact file. The generator copies it and never builds a new one.
 
-From the repository root, on CPU, with torch capped at 56 threads:
+From the repository root, on CPU, with torch capped at up to 56 threads:
 
 ```bash
 JAX_PLATFORMS=cpu TPU_VISIBLE_CHIPS= \
@@ -21,9 +22,8 @@ JAX_PLATFORMS=cpu TPU_VISIBLE_CHIPS= \
     --mmlu /path/to/mmlu-1000.jsonl
 ```
 
-The script binds to NUMA node 1 if you did not, and it exits if JAX or
-libtpu is already imported. `--mmlu` must be that pinned sample. The
-generator copies it. It does not build a new one.
+When NUMA node 1 and `numactl` are present, the script binds itself to node 1
+if you did not. It exits if JAX or `libtpu` is already imported.
 
 Point the test at the directory you generated:
 

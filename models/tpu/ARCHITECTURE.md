@@ -40,7 +40,8 @@ are imported from `resin.backend.tpu.kernels`; a plug-in does not carry its own.
 - `kv_dtype=None` selects a float8 e4m3 cache.
 - Q, K, V, gate and up are column-parallel (`P("tp", None)`). O and down are
   row-parallel (`P(None, "tp")`) and reduce over `tp` inside the matmul. The LM
-  head shards its vocabulary rows, and the runner gathers the logits.
+  head shards its vocabulary rows; the runner keeps logits sharded through
+  sampling and gathers them only for prompt scoring or logprobs.
 - Q and K are RMS-normalized per head before RoPE, which has no config flag in
   Transformers' `Qwen3Attention`. Query width is `heads * head_dim`, wider than
   `hidden_size`.
